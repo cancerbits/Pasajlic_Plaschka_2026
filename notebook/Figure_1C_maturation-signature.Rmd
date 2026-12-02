@@ -1,0 +1,668 @@
+---
+title: "Figure 1C, Extended Data Fig. 1d - BMDM maturation signature (day x+2 versus day x)"
+author: "Maud Plaschka"
+date: "`r Sys.Date()`"
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = FALSE,
+                      dev = c("png", "pdf"))
+
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(msigdbr)
+library(clusterProfiler)  # only for enrichment
+library(enrichplot)       # to visualize enrichment
+library(data.table)
+library(tidyverse)
+
+```
+
+## Variables 
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+cfg$col.condition <- c(
+  "ctr" = "#1b7837"    )
+cfg$col.time <- c("24h" = "#ffffcc",  # light yellow
+                  "3d"  = "#a1dab4",  # light teal
+                  "5d"  = "#41b6c4",  # medium teal-blue
+                  "7d"  = "#225ea8")  # dark blue
+
+cfg$col.time.comp <- c("3_vs_1" = "#ffffcc",  # light yellow
+                  "5_vs_3"  = "#a1dab4",  # light teal
+                  "7_vs_5"  = "#41b6c4")  # dark blue
+
+
+```
+
+
+
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+## Input
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+We load the `dds` object initialized in `00_DESeq_RNA-maturation_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+```
+
+### Gene sets for enrichment
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+background <-  (mcols(dds))$gene_name
+  
+GO_H_gene_sets = msigdbr(species = "mouse", category = "H")
+msigdbr_t2g_H = GO_H_gene_sets %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+
+C5 <- msigdbr(species = "mouse", category = "C5", subcategory = "BP")
+msigdbr_t2g_C5 = C5 %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+```
+
+
+
+# Differential expression analysis, day[x+2] versus day[x]
+
+## untreated, day 13 versus day 10
+
+### List of DEG
+
+```{r message=FALSE, warning=FALSE}
+
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+var$ref <- var$condition[2]
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+DT::datatable(as.data.table(res[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]] <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.tibble() %>%
+  filter(is.finite(padj),
+         padj < cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH)
+
+DT::datatable(as.data.table(moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              paste0(var$condition[1], "_vs_", var$ref))
+
+```
+### Heatmap
+
+```{r , echo=TRUE, fig.height=8, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+sample_selec <- c(rownames(colData(dds))[grepl(var$group[1],rownames(colData(dds))) ])
+
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c( "time", "group")])
+df_col <- df_col[order(df_col$group),]
+
+toplot <- log2(counts.keep[unique((moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]$gene_id)), rownames(df_col)]+1)
+
+# calculate percentile per row to threshold
+q <- apply(toplot, 1, FUN = function(x){
+  quantile(x, probs = c(cfg$percentile[1],cfg$percentile[2]))})
+for(i in 1:dim(toplot)[1]){
+  toplot[i,] <- sapply(toplot[i,],  FUN = function(x){
+    if(x < q[1,i]){x <- q[1,i]}
+    if(x > q[2,i]){x <- q[2,i]}
+    else{x <- x}
+  })
+}
+
+
+gene_symbols <- moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]][rownames(toplot),] %>%
+  as.data.frame() %>%
+  dplyr::select(gene_name, gene_id)
+
+# Set of genes to label (Ensembl or Symbol, depending on your tracking)
+genes_to_label <- c("Rbm39","Brd2","E2f8", "C1qc", "Spp1", "Cd68", "Cp", "H2-Ab1", "Cxcl9", "Cdk1", "Cdkn1a", "Cdkn2c",    "Rad51", "Rad18", "Aurkb", 
+  
+  #baf 
+ "Smarca4","Smarca2",
+  "Smarcb1",
+  "Smarcc1","Smarcc2",
+  "Smarcd1","Smarcd2","Smarcd3",
+  "Arid1a","Arid1b",
+  "Actl6a","Actl6b",
+  "Bcl7a","Bcl7b","Bcl7c",
+  "Bcl11a","Bcl11b",
+  "Dpf1","Dpf2","Dpf3",
+  "Phf10",
+  "Ss18","Ss18l1",
+  
+
+  
+
+#pbaf
+ "Arid2",
+  "Pbrm1",
+  "Brd7",
+  "Phf10",
+
+# ncbaf
+  "Brd9",
+  "Gltscr1","Gltscr1l",
+  "Actl6a",
+
+# baf partner
+
+  "Brd2","Brd4",      # bromodomain partners
+  "Tcf3","Rbpj",      # lineage TF partners (Notch: Rbpj)
+  "Runx1","Runx3",
+  "Tead1","Tead4",
+  "Mef2a","Mef2c",
+  "Fos","Jun","Jund",
+  "Rel","Rela","Relb","Nfkb1","Nfkb2") 
+
+# Create label vector: symbols for selected, empty for others
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label, gene_symbols$gene_name, "")
+
+# Call pheatmap
+pheatmap::pheatmap(toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = TRUE,
+  cellwidth = 10,
+  cellheight = 0.4,
+  fontsize_row = 6,
+  
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 14,
+  main = paste0(var$condition[1], "_vs_", var$ref, "\n( n = ", dim(toplot)[1], " )"),
+  border_color = NA,
+  annotation_colors = list(time = cfg$col.time, group = cfg$col.condition)
+)
+
+
+```
+
+
+
+### enrichment analysis
+
+#### UP
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+signature <-  unique(moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]$gene_name[moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]$log2FoldChange >0])
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_C5)
+
+b_H <- barplot(ego_module1_H, title = "Mouse hallmark enriched pathways", showCategory = 3)  
+b_C <- barplot(ego_module1_C5, title = "Mouse C5 GO:BP enriched pathways", showCategory = 3) 
+
+enrichent_table <- NULL
+
+if(dim(b_H$data)[1]>0){
+  tmp <- b_H$data
+  tmp <- tmp[,]
+  tmp$ID <- factor(tmp$ID, levels = c(tmp$ID[order(tmp$Count)]))
+  tmp$set <- "H"
+  tmp$comp <- "UP"
+  tmp$day <- "3vs1"
+  enrichent_table <- rbind(enrichent_table, tmp)
+}
+
+if(dim(b_C$data)[1]>0){
+  tmp <- b_C$data
+  tmp <- tmp[,]
+  tmp$ID <- factor(tmp$ID, levels = c(tmp$ID[order(tmp$Count)]))
+  tmp$set <- "MSigDB:C5:BP"
+  tmp$comp <- "UP"
+  tmp$day <- "3vs1"
+  enrichent_table <- rbind(enrichent_table, tmp)
+}
+
+
+```
+
+
+### DOWN
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+
+signature <-  unique(moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]$gene_name[moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]$log2FoldChange <0])
+
+
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_C5)
+
+b_H <- barplot(ego_module1_H, title = "Mouse hallmark enriched pathways", showCategory = 3)  
+b_C <- barplot(ego_module1_C5, title = "Mouse C5 GO:BP enriched pathways", showCategory = 3) 
+
+
+if(dim(b_H$data)[1]>0){
+  tmp <- b_H$data
+  tmp <- tmp[,]
+  tmp$ID <- factor(tmp$ID, levels = c(tmp$ID[order(tmp$Count)]))
+  tmp$set <- "H"
+  tmp$comp <- "DOWN"
+  tmp$day <- "3vs1"
+  enrichent_table <- rbind(enrichent_table, tmp)
+}
+
+if(dim(b_C$data)[1]>0){
+  tmp <- b_C$data
+  tmp <- tmp[,]
+  tmp$ID <- factor(tmp$ID, levels = c(tmp$ID[order(tmp$Count)]))
+  tmp$set <- "MSigDB:C5:BP"
+  tmp$comp <- "DOWN"
+  tmp$day <- "3vs1"
+  enrichent_table <- rbind(enrichent_table, tmp)
+}
+
+```
+
+
+```{r, fig.height=8, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+plot_df <- enrichent_table %>%
+  filter(p.adjust < 0.05) %>%
+  mutate(
+    comp = factor(comp, levels = c("UP", "DOWN")),
+    set = factor(set, levels = c("H", "MSigDB:C5:BP")),
+    day = factor(day, levels = c("3vs1")),
+    logp = -log10(p.adjust),
+
+   # Clean up Description
+    Description_clean = Description %>%
+      str_remove("^GOBP_") %>%
+      str_remove("^HALLMARK_") %>%
+      str_replace_all("_", " "),
+    
+    # Get first 4 words
+    Description_short = map_chr(str_split(Description_clean, " "), ~ str_c(head(.x, 4), collapse = " ")),
+
+    # Make sure it's unique by appending a suffix if duplicated
+    Description_short_unique = make.unique(Description_short, sep = " ... "),
+
+    # Wrap and reorder
+    Description_wrapped = str_wrap(Description_short_unique, width = 40),
+    Description_wrapped = fct_reorder(Description_wrapped, Count),
+
+    facet_group = paste( comp, set, sep = " | ")
+  )
+
+ggplot(plot_df, aes(x = Count, y = Description_wrapped, fill = comp)) +
+  geom_col(width = 0.8) +
+  geom_text(
+    aes(label = format(p.adjust, scientific = TRUE, digits = 2)),
+    color = "black",
+    size = 6,
+    hjust = 1) +
+  scale_x_continuous(transform = "log2") +
+  facet_wrap(~ facet_group, scales = "free_y", ncol = 1) +
+  scale_fill_manual(values = c("UP" = "#fec44f", "DOWN" = "#80cdc1"), name = "Comparison") +
+  labs(x = "Gene Count", y = "") +
+  theme_minimal(base_size = 32) +
+  theme(
+    strip.text = element_blank(),
+    axis.text.y = element_text(size = 20),
+    panel.spacing.x = unit(4, "cm"),
+    legend.position="none"
+  ) +
+ 
+  coord_cartesian(clip = "off")  # ensure text doesn't get clipped
+
+```
+
+## untreated, day 17 versus day 15
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("5d", "7d")
+var$time_value <- c(5, 7)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+var$ref <- var$condition[2]
+
+```
+
+
+### List of DEG
+
+
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+DT::datatable(as.data.table(res[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]] <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.tibble() %>%
+  filter(is.finite(padj),
+         padj < cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH)
+
+DT::datatable(as.data.table(moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              paste0(var$condition[1], "_vs_", var$ref))
+
+```
+
+
+## untreated, day 15 versus day 13
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("3d", "5d")
+var$time_value <- c(3, 5)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+var$ref <- var$condition[2]
+
+```
+
+
+### List of DEG
+
+
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+DT::datatable(as.data.table(res[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]] <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.tibble() %>%
+  filter(is.finite(padj),
+         padj < cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH)
+
+DT::datatable(as.data.table(moduleRegs[[paste0(var$condition[1], "_vs_", var$ref)]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              paste0(var$condition[1], "_vs_", var$ref))
+
+```
+
+
+## Figure 1C, Combined list of DEG for all timepoints
+
+```{r message=FALSE, warning=FALSE}
+
+combined <- dplyr::bind_rows(moduleRegs) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(unique(time), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),            # take sign of most extreme value
+    gene_name = first(gene_name),
+    .groups = "drop"
+  )
+
+DT::datatable(as.data.table(combined), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows(moduleRegs) %>%
+  dplyr::select(gene_id, time, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = time,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+# we order the genes based on the logFC at day 1 --> day 7
+
+logFC_ordered <- logFC %>%
+  mutate(
+    tier = dplyr::case_when(
+      !is.na(`3_vs_1`) ~ 1,
+      !is.na(`5_vs_3`) & is.na(`3_vs_1`) ~ 2,
+      !is.na(`7_vs_5`) & is.na(`5_vs_3`) & is.na(`3_vs_1`) ~ 3,
+      TRUE ~ 5
+    ),
+    # use this for descending sorting later
+    sort_value = dplyr::case_when(
+      tier == 1 ~ `3_vs_1`,
+      tier == 2 ~ `5_vs_3`,
+      tier == 3 ~ `7_vs_5`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  arrange(tier, desc(sort_value)) %>%
+  dplyr::select(-tier, -sort_value)
+
+```
+
+## heatmap
+
+```{r Figure_1C, echo=TRUE, fig.height=15, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <-   rownames(colData(dds))
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "group")])
+df_col <- df_col[order(df_col$group),]
+
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order, rownames(df_col)] + 1)
+
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c("Mki67", "Cdkn2c", "E2f8", "Aurkb", "Cdk1", "Rad51", "Rad18", "Cdkn1a", "Spp1",
+                    "Brd2", "Rbm39", "Cxcl9", "H2-Ab1", "Cp", "Cd68", "C1qc",
+                    "Stat1", "Ifit3")
+
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 8,
+  cellheight = 0.4,
+  fontsize_row = 10,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 18,
+  main = paste0("BMDM", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+  annotation_colors = list(time = cfg$col.time, group = cfg$col.condition)
+)
+
+
+
+
+```
+
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

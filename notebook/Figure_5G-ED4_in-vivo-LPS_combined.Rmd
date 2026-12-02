@@ -1,0 +1,709 @@
+---
+title: "Figure 5G, Extended Data Fig. 4 - combined panels of the in vivo LPS response (Han et al., Mould et al.)"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document:
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Aim
+
+Is the maturation-dependent, stimulus-induced response we describe in BMDM (Figure 5, LPS response clusters i to vi) also found in vivo?
+
+This notebook uses two public in vivo LPS-challenge datasets in which **mature, tissue-resident** and **newly recruited, monocyte-derived** alveolar macrophages were sorted from the same lungs after intratracheal LPS:
+
+- [GSE225406](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE225406), Han et al., _J Immunol_ 2023: resident AM and bone marrow-derived recruited macrophages, day 0 (resident only), 1, 3 and 7 after LPS, n = 3 to 5 mice. **Main figure (Figure 5G-I).**
+- [GSE94749](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE94749), Mould et al., _Am J Respir Cell Mol Biol_ 2017: resident and recruited AM, day 0 (resident only), 3, 6, 9 and 12 after LPS, n = 3. **Supplementary figure (Figure S3E-G).**
+
+For each dataset we show:
+
+- **ssGSEA score per mouse** (boxplots), resident and recruited macrophages per day after LPS.
+- **ssGSEA score per mouse** (heatmap, z-score per LPS cluster across the samples of the dataset).
+- **Delta to the untreated resident AM (day 0).** Untreated resident AM are the only untreated group in both datasets (recruited macrophages are absent from the healthy lung), so they are used as the common reference for both populations: delta = score of each mouse minus the mean score of the untreated resident AM of the same dataset. Each group (population x day) is compared to the untreated resident AM. _For recruited macrophages, the delta therefore combines the LPS response and the difference in cell identity (origin, maturation) with resident AM._
+
+The same delta plots are shown for the maturation signatures (Figure S3H-I).
+
+The ssGSEA scores are **not** recomputed here: they are read from the output of `Figure_5G-ED4A_in-vivo-LPS_han.Rmd` and `Figure_ED4B-C_in-vivo-LPS_mould.Rmd`, which have to be run first. Both notebooks use the same signatures (maturation UP / DOWN = BMDM day 13 versus day 11, Figure 1C; LPS_i to LPS_vi = Figure 5 / Figure S3C) and the same ssGSEA settings (`GSVA::ssgseaParam`).
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(data.table)
+library(ggplot2)
+library(patchwork)
+library(pheatmap)
+library(tidyverse)
+
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+# no random step in this notebook except the jitter of the dots, fixed with this seed
+cfg <- list()
+cfg$SEED <- 12345
+set.seed(cfg$SEED)
+
+cfg$P_THRESH <- 0.05
+
+# input: per-sample ssGSEA scores written by Figure_5G-ED4A_in-vivo-LPS_han.Rmd and Figure_ED4B-C_in-vivo-LPS_mould.Rmd
+cfg$SCORES_HAN   <- file.path(RESULTS_DIR, "Han_GSE225406_ssGSEA_scores.tsv")
+cfg$SCORES_MOULD <- file.path(RESULTS_DIR, "reanalysis", "GSE94749_Mould_ssGSEA_per-sample.csv")
+
+cfg$OUT_DIR <- file.path(RESULTS_DIR, "reanalysis")
+dir.create(cfg$OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+cfg$datasets <- c("Han" = "Han et al. 2023\n(GSE225406)",
+                  "Mould" = "Mould et al. 2017\n(GSE94749)")
+
+cfg$sets <- list("Maturation" = c("Maturation.UP", "Maturation.DOWN"),
+                 "LPS" = c("LPS_i", "LPS_ii", "LPS_iii", "LPS_iv", "LPS_v", "LPS_vi"))
+
+# cluster labels as in Figure 5 / Figure S3
+cfg$cluster_labels <- c("LPS_i" = "i", "LPS_ii" = "ii", "LPS_iii" = "iii",
+                        "LPS_iv" = "iv", "LPS_v" = "v", "LPS_vi" = "vi")
+cfg$cluster_desc <- c("LPS_i"   = "i\nimmature-specific, up",
+                      "LPS_ii"  = "ii\nimmature-specific, down",
+                      "LPS_iii" = "iii\nshared, up",
+                      "LPS_iv"  = "iv\nshared, down",
+                      "LPS_v"   = "v\nmature-specific, up",
+                      "LPS_vi"  = "vi\nmature-specific, down")
+
+# colours re-used from the figures of the preprint
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+cfg$col.logFC <- colorRampPalette(c("#ffffe5", "#fec44f", "#993404"))(100)  # days after LPS, as in Figure_ED4B-C_in-vivo-LPS_mould.Rmd
+# LPS clusters: UP clusters in orange, DOWN clusters in blue-green (as in Figure_ED4B-C_in-vivo-LPS_mould.Rmd)
+cfg$col.LPS_cluster <- c("LPS_i" = "#fed976", "LPS_iii" = "#feb24c", "LPS_v" = "#fd8d3c",
+                         "LPS_ii" = "#c7eae5", "LPS_iv" = "#80cdc1", "LPS_vi" = "#01665e",
+                         "Maturation.UP" = "#fd8d3c", "Maturation.DOWN" = "#01665e")
+# populations with the maturation time palette of Figure 1 (cfg$col.time):
+# mature resident AM = "7d" dark blue, recruited (maturing) macrophages = "5d" teal
+cfg$col.population <- c("resident" = "#225ea8",
+                        "recruited" = "#41b6c4")
+
+```
+
+## Functions
+
+```{r message=FALSE, warning=FALSE}
+
+# Welch t-test that returns NA instead of an error (e.g. constant values)
+welch_p <- function(x, y){
+  tryCatch(t.test(x, y)$p.value, error = function(e) NA_real_)
+}
+
+p_to_star <- function(p){
+  case_when(is.na(p) ~ "",
+            p < 0.001 ~ "***",
+            p < 0.01  ~ "**",
+            p < 0.05  ~ "*",
+            TRUE ~ "")
+}
+
+```
+
+# Data
+
+## ssGSEA scores
+
+```{r message=FALSE, warning=FALSE}
+
+if(!file.exists(cfg$SCORES_HAN))   stop("Missing ", cfg$SCORES_HAN, ": please run Figure_5G-ED4A_in-vivo-LPS_han.Rmd first.")
+if(!file.exists(cfg$SCORES_MOULD)) stop("Missing ", cfg$SCORES_MOULD, ": please run Figure_ED4B-C_in-vivo-LPS_mould.Rmd first.")
+
+# Han et al.: AM = resident alveolar macrophages, BM-Mac = bone marrow-derived recruited macrophages
+han <- fread(cfg$SCORES_HAN, data.table = FALSE) %>%
+  transmute(dataset = "Han",
+            signature = as.character(signature),
+            geo_accession, title,
+            population = recode(cell_type, "AM" = "resident", "BM-Mac" = "recruited"),
+            day = as.numeric(day),
+            score)
+
+# Mould et al.: resident and recruited alveolar macrophages
+mould <- fread(cfg$SCORES_MOULD, data.table = FALSE) %>%
+  transmute(dataset = "Mould",
+            signature = as.character(gene_set),
+            geo_accession, title,
+            population = as.character(population),
+            day = as.numeric(as.character(day)),
+            score)
+
+scores <- bind_rows(han, mould) %>%
+  mutate(signature  = factor(signature, levels = unlist(cfg$sets)),
+         population = factor(population, levels = names(cfg$col.population)),
+         dataset_label = factor(cfg$datasets[dataset], levels = cfg$datasets))
+
+stopifnot(!anyNA(scores$signature), !anyNA(scores$population), !anyNA(scores$day))
+
+scores %>%
+  distinct(dataset, population, day, geo_accession) %>%
+  dplyr::count(dataset, population, day, name = "n_mice") %>%
+  pivot_wider(names_from = day, values_from = n_mice, names_prefix = "day ")
+
+```
+
+
+# Delta to the untreated resident AM (day 0)
+
+For each dataset and signature, delta = ssGSEA score of each sample minus the mean score of the untreated (day 0) resident AM of the same dataset, for both resident and recruited macrophages.
+Each group (population x day after LPS) is compared to the untreated resident AM with a Welch t-test; P values are adjusted per dataset across all signatures and groups (Benjamini-Hochberg).
+
+```{r message=FALSE, warning=FALSE}
+
+baseline <- scores %>%
+  filter(population == "resident", day == 0) %>%
+  group_by(dataset, signature) %>%
+  summarise(baseline = mean(score), .groups = "drop")
+
+delta <- scores %>%
+  left_join(baseline, by = c("dataset", "signature")) %>%
+  mutate(delta = score - baseline)
+
+stats_delta <- delta %>%
+  group_by(dataset, signature) %>%
+  group_modify(function(d, k){
+    ref <- d$score[d$population == "resident" & d$day == 0]
+    d %>%
+      filter(!(population == "resident" & day == 0)) %>%
+      group_by(population, day) %>%
+      summarise(n = n(),
+                mean_delta = mean(delta),
+                p_value = welch_p(score, ref),
+                .groups = "drop")
+  }) %>%
+  group_by(dataset) %>%
+  mutate(padj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  mutate(label = p_to_star(padj))
+
+fwrite(stats_delta, file.path(cfg$OUT_DIR, "Figure-5_delta-to-resident-day0_stats.tsv"), sep = "\t")
+
+DT::datatable(as.data.table(stats_delta) %>% mutate(across(where(is.numeric), ~ signif(.x, 3))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip', buttons = c('csv', 'excel')),
+              caption = "Delta to untreated resident AM (Welch t-test versus untreated resident AM, BH per dataset)")
+
+```
+
+# Plot functions
+
+```{r message=FALSE, warning=FALSE}
+
+# cluster label used in the facets: "i\nimmature-specific, up", ...
+add_cluster <- function(df){
+  df %>% mutate(cluster = factor(ifelse(signature %in% names(cfg$cluster_desc),
+                                        cfg$cluster_desc[as.character(signature)],
+                                        gsub("\\.", "-", as.character(signature))),
+                                 levels = c(cfg$cluster_desc, "Maturation-UP", "Maturation-DOWN")))
+}
+
+day_levels <- function(ds) as.character(sort(unique(scores$day[scores$dataset == ds])))
+
+# ssGSEA score per sample, resident and recruited, per day after LPS
+plot_box <- function(ds, sigs){
+  scores %>%
+    filter(dataset == ds, signature %in% sigs) %>%
+    add_cluster() %>%
+    mutate(day_f = factor(day, levels = day_levels(ds))) %>%
+    ggplot(aes(x = day_f, y = score, fill = population)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(aes(colour = population), size = 3,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = cfg$SEED),
+               show.legend = FALSE) +
+    facet_wrap(~ cluster, nrow = 1, scales = "free_y") +
+    scale_fill_manual(values = cfg$col.population, drop = FALSE) +
+    scale_colour_manual(values = cfg$col.population, drop = FALSE) +
+    labs(x = "day after intratracheal LPS", y = "ssGSEA score", fill = "",
+         title = gsub("\n", " ", cfg$datasets[ds])) +
+    theme_bw() +
+    theme(text = element_text(size = 30),
+          strip.background = element_blank(),
+          legend.position = "top")
+}
+
+# heatmap of the ssGSEA scores per sample (z-score per signature across the samples of the dataset),
+# same colours and layout as the heatmaps of Figure 1C and Figure 5
+plot_heatmap <- function(ds, sigs){
+  d <- scores %>% filter(dataset == ds, signature %in% sigs)
+  smp <- d %>%
+    distinct(geo_accession, title, population, day) %>%
+    arrange(population, day, title)
+  mat <- d %>%
+    dplyr::select(signature, geo_accession, score) %>%
+    pivot_wider(names_from = geo_accession, values_from = score) %>%
+    column_to_rownames("signature") %>%
+    as.matrix()
+  mat <- mat[sigs, smp$geo_accession, drop = FALSE]
+  rownames(mat) <- ifelse(rownames(mat) %in% names(cfg$cluster_desc),
+                          gsub("\n", " - ", cfg$cluster_desc[rownames(mat)]), rownames(mat))
+
+  df_col <- data.frame(population = as.character(smp$population),
+                       day = factor(smp$day, levels = day_levels(ds)),
+                       row.names = smp$geo_accession)
+  col.day <- setNames(cfg$col.logFC[round(seq(1, 100, length.out = nlevels(df_col$day)))], levels(df_col$day))
+  cond <- paste(smp$population, smp$day)
+  gaps <- which(head(cond, -1) != tail(cond, -1))
+
+  pheatmap::pheatmap(mat,
+    scale = "row",
+    cluster_rows = FALSE,
+    cluster_cols = FALSE,
+    show_colnames = FALSE,
+    annotation_col = df_col,
+    annotation_colors = list(population = cfg$col.population, day = col.day),
+    gaps_col = gaps,
+    color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+    border_color = NA,
+    cellheight = 30,
+    fontsize = 16,
+    main = paste0(gsub("\n", " ", cfg$datasets[ds]), " - ssGSEA score, z-score per cluster"))
+}
+
+# heatmap of the delta to the untreated resident AM (score minus mean score of the untreated resident AM, not scaled),
+# one column per mouse, colour scale symmetric around 0 (turquoise = lower, orange = higher than untreated resident AM)
+cfg$LPS_grouped <- c("LPS_i", "LPS_iii", "LPS_v", "LPS_ii", "LPS_iv", "LPS_vi")  # induced clusters, then repressed clusters
+plot_heatmap_delta <- function(ds, sigs, gaps_row = NULL){
+  d <- delta %>% filter(dataset == ds, signature %in% sigs)
+  smp <- d %>%
+    distinct(geo_accession, title, population, day) %>%
+    arrange(population, day, title)
+  mat <- d %>%
+    dplyr::select(signature, geo_accession, delta) %>%
+    pivot_wider(names_from = geo_accession, values_from = delta) %>%
+    column_to_rownames("signature") %>%
+    as.matrix()
+  mat <- mat[sigs, smp$geo_accession, drop = FALSE]
+  rownames(mat) <- ifelse(rownames(mat) %in% names(cfg$cluster_desc),
+                          gsub("\n", " - ", cfg$cluster_desc[rownames(mat)]), rownames(mat))
+  df_col <- data.frame(population = as.character(smp$population),
+                       day = factor(smp$day, levels = day_levels(ds)),
+                       row.names = smp$geo_accession)
+  col.day <- setNames(cfg$col.logFC[round(seq(1, 100, length.out = nlevels(df_col$day)))], levels(df_col$day))
+  cond <- paste(smp$population, smp$day)
+  lim <- max(abs(mat), na.rm = TRUE)
+  pheatmap::pheatmap(mat,
+    scale = "none",
+    breaks = seq(-lim, lim, length.out = 101),
+    cluster_rows = FALSE,
+    cluster_cols = FALSE,
+    show_colnames = FALSE,
+    annotation_col = df_col,
+    annotation_colors = list(population = cfg$col.population, day = col.day),
+    gaps_col = which(head(cond, -1) != tail(cond, -1)),
+    gaps_row = gaps_row,
+    color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+    border_color = NA,
+    cellheight = 30,
+    fontsize = 16,
+    main = paste0(gsub("\n", " ", cfg$datasets[ds]), "\ndelta ssGSEA score versus untreated resident AM"))
+}
+
+# delta to the untreated resident AM, both populations, with the test versus untreated resident AM
+plot_delta <- function(ds, sigs){
+  toplot <- delta %>%
+    filter(dataset == ds, signature %in% sigs) %>%
+    add_cluster() %>%
+    mutate(day_f = factor(day, levels = day_levels(ds)))
+  lab <- stats_delta %>%
+    filter(dataset == ds, signature %in% sigs) %>%
+    add_cluster() %>%
+    left_join(toplot %>% group_by(signature) %>% summarise(ymax = max(delta), .groups = "drop"), by = "signature") %>%
+    mutate(day_f = factor(day, levels = day_levels(ds)),
+           population = factor(population, levels = names(cfg$col.population)))
+
+  ggplot(toplot, aes(x = day_f, y = delta, fill = population)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(aes(colour = population), size = 3,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = cfg$SEED),
+               show.legend = FALSE) +
+    geom_text(data = lab, aes(x = day_f, y = ymax, label = label, colour = population),
+              position = position_dodge(width = 0.8), vjust = -0.2, size = 9, show.legend = FALSE) +
+    facet_wrap(~ cluster, nrow = 1) +  # same y axis for all clusters
+    scale_fill_manual(values = cfg$col.population, drop = FALSE) +
+    scale_colour_manual(values = cfg$col.population, drop = FALSE) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.2))) +
+    labs(x = "day after intratracheal LPS",
+         y = "Delta ssGSEA score\n(versus untreated resident AM)", fill = "",
+         title = gsub("\n", " ", cfg$datasets[ds])) +
+    theme_bw() +
+    theme(text = element_text(size = 30),
+          strip.background = element_blank(),
+          legend.position = "top")
+}
+
+```
+
+# Figure 5 - Han et al. 2023 (GSE225406)
+
+## Figure 5G - ssGSEA score per mouse
+
+```{r Figure-5G_Han_boxplot_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+plot_box("Han", cfg$sets$LPS)
+
+```
+
+## Figure 5H - heatmap of the ssGSEA scores
+
+```{r Figure-5H_Han_heatmap_LPS, echo=TRUE, fig.width=14, fig.height=5}
+
+plot_heatmap("Han", cfg$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, clusters in the order i to vi
+
+```{r Figure-5H_Han_heatmap_delta_LPS, echo=TRUE, fig.width=14, fig.height=5.5}
+
+plot_heatmap_delta("Han", cfg$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, induced (i, iii, v) then repressed (ii, iv, vi) clusters
+
+```{r Figure-5H_Han_heatmap_delta_LPS_grouped, echo=TRUE, fig.width=14, fig.height=5.8}
+
+plot_heatmap_delta("Han", cfg$LPS_grouped, gaps_row = 3)
+
+```
+
+## Figure 5I - delta to the untreated resident AM
+
+```{r Figure-5I_Han_delta_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+plot_delta("Han", cfg$sets$LPS)
+
+```
+
+# Figure S3 - Mould et al. 2017 (GSE94749)
+
+## Figure S3E - ssGSEA score per mouse
+
+```{r Figure-S3E_Mould_boxplot_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+plot_box("Mould", cfg$sets$LPS)
+
+```
+
+## Figure S3F - heatmap of the ssGSEA scores
+
+```{r Figure-S3F_Mould_heatmap_LPS, echo=TRUE, fig.width=14, fig.height=5}
+
+plot_heatmap("Mould", cfg$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, clusters in the order i to vi
+
+```{r Figure-S3F_Mould_heatmap_delta_LPS, echo=TRUE, fig.width=14, fig.height=5.5}
+
+plot_heatmap_delta("Mould", cfg$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, induced (i, iii, v) then repressed (ii, iv, vi) clusters
+
+```{r Figure-S3F_Mould_heatmap_delta_LPS_grouped, echo=TRUE, fig.width=14, fig.height=5.8}
+
+plot_heatmap_delta("Mould", cfg$LPS_grouped, gaps_row = 3)
+
+```
+
+## Figure S3G - delta to the untreated resident AM
+
+```{r Figure-S3G_Mould_delta_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+plot_delta("Mould", cfg$sets$LPS)
+
+```
+
+# Figure S3 - maturation signatures
+
+## Figure S3H - Han et al. 2023, delta to the untreated resident AM
+
+```{r Figure-S3H_Han_delta_maturation, echo=TRUE, fig.width=14, fig.height=9}
+
+plot_delta("Han", cfg$sets$Maturation)
+
+```
+
+## Figure S3I - Mould et al. 2017, delta to the untreated resident AM
+
+```{r Figure-S3I_Mould_delta_maturation, echo=TRUE, fig.width=14, fig.height=9}
+
+plot_delta("Mould", cfg$sets$Maturation)
+
+```
+
+# Previous version of the panels (kept for the record)
+
+First version of the panels (resident AM only for the delta, resident minus recruited heatmap, boxplots of both datasets side by side). Not used in the figures anymore.
+
+## Response to LPS relative to baseline (resident AM)
+
+For each dataset and signature, delta = ssGSEA score of each resident AM sample minus the mean score of the untreated (day 0) resident AM of the same dataset.
+Each LPS-challenged day is compared to day 0 with a Welch t-test; P values are adjusted per dataset across all signatures and days (Benjamini-Hochberg, as in `Figure_5G-ED4A_in-vivo-LPS_han.Rmd` / `Figure_ED4B-C_in-vivo-LPS_mould.Rmd`).
+
+```{r message=FALSE, warning=FALSE}
+
+baseline <- scores %>%
+  filter(population == "resident", day == 0) %>%
+  group_by(dataset, signature) %>%
+  summarise(baseline = mean(score), .groups = "drop")
+
+delta_res <- scores %>%
+  filter(population == "resident") %>%
+  left_join(baseline, by = c("dataset", "signature")) %>%
+  mutate(delta = score - baseline,
+         day_f = factor(day, levels = sort(unique(day))))
+
+stats_delta_res <- delta_res %>%
+  group_by(dataset, signature) %>%
+  group_modify(function(d, k){
+    d0 <- d$score[d$day == 0]
+    d %>%
+      filter(day > 0) %>%
+      group_by(day) %>%
+      summarise(n = n(),
+                mean_delta = mean(delta),
+                p_value = welch_p(score, d0),
+                .groups = "drop")
+  }) %>%
+  group_by(dataset) %>%
+  mutate(padj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  mutate(label = p_to_star(padj))
+
+fwrite(stats_delta_res, file.path(cfg$OUT_DIR, "Figure-5_old_resident-AM_delta-to-day0_stats.tsv"), sep = "\t")
+
+DT::datatable(as.data.table(stats_delta_res) %>% mutate(across(where(is.numeric), ~ signif(.x, 3))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip', buttons = c('csv', 'excel')),
+              caption = "Resident AM, LPS-challenged versus untreated (Welch t-test, BH per dataset)")
+
+```
+
+```{r message=FALSE, warning=FALSE}
+
+# one row per dataset (the days after LPS differ between the two datasets), combined with patchwork
+plot_delta_res_one <- function(sigs, ds, show_x_title){
+  toplot <- delta_res %>% filter(signature %in% sigs, dataset == ds) %>%
+    mutate(cluster = factor(ifelse(signature %in% names(cfg$cluster_desc),
+                                   cfg$cluster_desc[as.character(signature)], as.character(signature)),
+                            levels = c(cfg$cluster_desc, cfg$sets$Maturation)),
+           day_f = droplevels(day_f))
+  lab <- stats_delta_res %>% filter(signature %in% sigs, dataset == ds) %>%
+    left_join(toplot %>% group_by(signature) %>% summarise(ymax = max(delta), .groups = "drop"),
+              by = "signature") %>%
+    mutate(cluster = factor(ifelse(signature %in% names(cfg$cluster_desc),
+                                   cfg$cluster_desc[as.character(signature)], as.character(signature)),
+                            levels = levels(toplot$cluster)),
+           day_f = factor(day, levels = levels(toplot$day_f)))
+
+  ggplot(toplot, aes(x = day_f, y = delta)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    geom_boxplot(aes(fill = signature), outlier.shape = NA, alpha = 0.8, width = 0.7, show.legend = FALSE) +
+    geom_point(size = 3, position = position_jitter(width = 0.1, seed = cfg$SEED)) +
+    geom_text(data = lab, aes(x = day_f, y = ymax, label = label), vjust = -0.3, size = 9) +
+    facet_grid(. ~ cluster) +
+    scale_fill_manual(values = cfg$col.LPS_cluster) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.2))) +
+    labs(x = ifelse(show_x_title, "day after intratracheal LPS", ""),
+         y = "Delta ssGSEA score\n(versus untreated AM)",
+         title = gsub("\n", " ", cfg$datasets[ds])) +
+    theme_bw() +
+    theme(text = element_text(size = 30),
+          strip.background = element_blank())
+}
+
+plot_delta_res <- function(sigs){
+  plot_delta_res_one(sigs, "Han", FALSE) / plot_delta_res_one(sigs, "Mould", TRUE)
+}
+
+```
+
+## (old) LPS response clusters
+
+```{r old_Figure-5G_resident-AM_delta_LPS, echo=TRUE, fig.width=30, fig.height=14}
+
+plot_delta_res(cfg$sets$LPS)
+
+```
+
+## (old) maturation signatures
+
+```{r old_Figure-S3G_resident-AM_delta_maturation, echo=TRUE, fig.width=14, fig.height=14}
+
+plot_delta_res(cfg$sets$Maturation)
+
+```
+
+## Resident versus recruited macrophages at the same day after LPS
+
+For each dataset, signature and day at which both populations were sorted: difference of the mean ssGSEA scores (resident minus recruited) and Welch t-test, BH-adjusted per dataset across all signatures and days (identical to the tests in `Figure_5G-ED4A_in-vivo-LPS_han.Rmd` / `Figure_ED4B-C_in-vivo-LPS_mould.Rmd`).
+A positive difference (orange) means a higher score in the mature resident AM, a negative difference (blue-green) a higher score in the recruited macrophages.
+
+```{r message=FALSE, warning=FALSE}
+
+stats_pop <- scores %>%
+  group_by(dataset, dataset_label, signature, day) %>%
+  filter(n_distinct(population) == 2) %>%
+  summarise(n_resident  = sum(population == "resident"),
+            n_recruited = sum(population == "recruited"),
+            mean_resident  = mean(score[population == "resident"]),
+            mean_recruited = mean(score[population == "recruited"]),
+            diff = mean_resident - mean_recruited,
+            p_value = welch_p(score[population == "resident"], score[population == "recruited"]),
+            .groups = "drop") %>%
+  group_by(dataset) %>%
+  mutate(padj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  mutate(label = p_to_star(padj),
+         column = factor(paste0("d", day), levels = paste0("d", sort(unique(day)))))
+
+fwrite(stats_pop %>% dplyr::select(-dataset_label, -column),
+       file.path(cfg$OUT_DIR, "Figure-5_old_resident-vs-recruited_stats.tsv"), sep = "\t")
+
+DT::datatable(as.data.table(stats_pop %>% dplyr::select(-dataset_label, -column)) %>%
+                mutate(across(where(is.numeric), ~ signif(.x, 3))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip', buttons = c('csv', 'excel')),
+              caption = "Resident versus recruited macrophages per day (Welch t-test, BH per dataset)")
+
+```
+
+```{r message=FALSE, warning=FALSE}
+
+plot_diff_old <- function(sigs, row_labels){
+  toplot <- stats_pop %>% filter(signature %in% sigs) %>%
+    mutate(row = factor(row_labels[as.character(signature)], levels = rev(row_labels[sigs])))
+  lim <- max(abs(toplot$diff))
+  ggplot(toplot, aes(x = column, y = row, fill = diff)) +
+    geom_tile(colour = "white", linewidth = 1) +
+    geom_text(aes(label = label), size = 10, vjust = 0.75) +
+    facet_grid(. ~ dataset_label, scales = "free_x", space = "free_x") +
+    scale_fill_gradientn(colours = cfg$HEATMAP_COLORS_BlueOrange, limits = c(-lim, lim),
+                         name = "Delta ssGSEA\nresident -\nrecruited") +
+    guides(fill = guide_colourbar(barheight = unit(6, "cm"))) +
+    labs(x = "day after intratracheal LPS", y = "") +
+    theme_bw() +
+    theme(text = element_text(size = 30),
+          panel.grid = element_blank(),
+          strip.background = element_blank())
+}
+
+```
+
+## (old) LPS response clusters
+
+```{r old_Figure-5H_resident-vs-recruited_LPS, echo=TRUE, fig.width=16, fig.height=9}
+
+plot_diff_old(cfg$sets$LPS, setNames(gsub("\n", " - ", cfg$cluster_desc), names(cfg$cluster_desc)))
+
+```
+
+## (old) maturation signatures
+
+```{r old_Figure-S3H_resident-vs-recruited_maturation, echo=TRUE, fig.width=14, fig.height=4.5}
+
+plot_diff_old(cfg$sets$Maturation, c("Maturation.UP" = "Maturation-UP", "Maturation.DOWN" = "Maturation-DOWN"))
+
+```
+
+## ssGSEA score per mouse, both datasets
+
+Each dot is one mouse, boxes show the median and interquartile range.
+
+```{r message=FALSE, warning=FALSE}
+
+# one column per dataset (different days and ssGSEA ranges), combined with patchwork
+plot_box_old_one <- function(sigs, ds, show_strip){
+  scores %>%
+    filter(signature %in% sigs, dataset == ds) %>%
+    mutate(day_f = factor(day, levels = sort(unique(day))),
+           cluster = factor(ifelse(signature %in% names(cfg$cluster_desc),
+                                   cfg$cluster_desc[as.character(signature)], as.character(signature)),
+                            levels = c(cfg$cluster_desc, cfg$sets$Maturation))) %>%
+    ggplot(aes(x = day_f, y = score, fill = population)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(aes(colour = population), size = 2.5,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = cfg$SEED),
+               show.legend = FALSE) +
+    facet_grid(cluster ~ ., scales = "free_y") +
+    scale_fill_manual(values = cfg$col.population, drop = FALSE) +
+    scale_colour_manual(values = cfg$col.population, drop = FALSE) +
+    labs(x = "day after intratracheal LPS", y = "ssGSEA score", fill = "",
+         title = gsub("\n", " ", cfg$datasets[ds])) +
+    theme_bw() +
+    theme(text = element_text(size = 30),
+          strip.background = element_blank(),
+          strip.text.y = if(show_strip) element_text(angle = 0) else element_blank(),
+          legend.position = "top")
+}
+
+plot_box_old <- function(sigs){
+  (plot_box_old_one(sigs, "Han", FALSE) | plot_box_old_one(sigs, "Mould", TRUE)) +
+    plot_layout(guides = "collect") & theme(legend.position = "top")
+}
+
+```
+
+## (old) LPS response clusters
+
+```{r old_Figure-S3E_ssGSEA_boxplot_LPS, echo=TRUE, fig.width=20, fig.height=30}
+
+plot_box_old(cfg$sets$LPS)
+
+```
+
+## (old) maturation signatures
+
+```{r old_Figure-S3F_ssGSEA_boxplot_maturation, echo=TRUE, fig.width=20, fig.height=12}
+
+plot_box_old(cfg$sets$Maturation)
+
+```
+
+
+# Numbers quoted in the text
+
+```{r message=FALSE, warning=FALSE}
+
+stats_delta %>%
+  filter(padj < cfg$P_THRESH) %>%
+  arrange(dataset, signature, population, day) %>%
+  mutate(across(c(mean_delta, p_value, padj), ~ signif(.x, 2)))
+
+```
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

@@ -1,0 +1,672 @@
+---
+title: "Figure 3B and Extended Data Fig. 2A - LOLA enrichment of maturation-related DARs"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document:
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+Genomic region overlap enrichment (LOLA; Fisher's exact test) of the differentially accessible regions (DARs) between day 13 and day 11 of the BMDM culture, separately for the four DAR groups of Fig. 3A (open promoter, open distal, closed promoter, closed distal).
+The background universe is the set of all accessible (annotated) regions detected in the ATAC-seq data set.
+The DARs are tested against three region databases:
+
+| Region database | Used for |
+|---|---|
+| Gosselin et al. 2014, active enhancer landscapes of tissue-specific macrophages (GEO [GSE62826](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE62826); mm10) | **Fig. 3B** |
+| ReMap2022 non-redundant ChIP-seq peaks (mm10), macrophage-related cell types | **Extended Data Fig. 2A** |
+| ENCODE SCREEN candidate cis-regulatory elements v3 (mm10) | not shown in the manuscript figures |
+
+The full table of results (all databases) is written to `results/Fig3B-ED2A_LOLA_results.csv` (Supplementary Table 4).
+
+**Input:**
+
+* `results/Fig3_DAR_genomic-regions.tsv` and `results/Fig3_universe_atac.tsv` (written by notebook `Figure_3A-D_rna-atac-integration`)
+* the region databases in `resources/regionsets/`: `ReMap/remap2022_nr_macs2_mm10_v1_0.bed.gz` and `custom_macrophage_data/gosselin2014_GSE62826/` have to be downloaded manually; the ENCODE SCREEN files are downloaded automatically (see `resources/README.md`)
+
+**Output:** `results/Fig3B-ED2A_LOLA_results.csv` and the bar plots `results/Fig3B-ED2A_LOLA_<database>_bars.pdf` (`gosselin2014_GSE62826`: Fig. 3B; `remap2022_nr_macs2_mm10_v1_0`: Extended Data Fig. 2A; `ENCODE_SCREEN_v3_mm10`: not in the manuscript) plus the combined figure `results/Fig3B-ED2A_LOLA_ALL_bars.pdf`. LOLA-compatible versions of the region databases are created in `resources/regionsets/` on the first run (this takes a while for ReMap).
+
+**Packages:** besides the packages of the other notebooks this one needs LOLA (Bioconductor), simpleCache and tidytext.
+
+```{r libraries, message=FALSE, warning=FALSE}
+for (pkg in c("LOLA", "simpleCache", "tidytext", "patchwork", "cowplot", "rtracklayer", "R.utils")) {
+  if (!requireNamespace(pkg, quietly = TRUE))
+    stop("R package '", pkg, "' is not installed. Install it, e.g. with renv::install('", pkg, "') ",
+         "(LOLA: renv::install('bioc::LOLA')).", call. = FALSE)
+}
+
+library(LOLA)
+library(data.table)
+library(simpleCache)
+library(GenomicRanges)
+library(ggplot2)
+
+region_dbs <- list()
+
+# LOLA-compatible region databases (created below from the downloaded files):
+db_root <- file.path(RESOURCES_DIR, "regionsets")
+# chain files for liftOver (only needed to convert region sets from other genome builds):
+genomes_root <- file.path(RESOURCES_DIR, "genomes")
+```
+
+Define utility functions for plotting, data manipulation, and generating new
+LOLA databases from different types of input files:
+
+```{r functions, echo=FALSE}
+pToSig <- function(p) {
+  x <- rep("n.s.", length(p))
+  x[p <= 0.05] <- "*"
+  x[p <= 0.01] <- "**"
+  x[p <= 0.005] <- "***"
+  return(x)
+}
+
+enrichmentDotPlot <- function(plot_data,
+                              top_n = 8, order_by = "pValueLog",
+                              plot_title = NULL,
+                              user_set_column = "userSet", term_column = "term",
+                              odds_ratio_column = "oddsRatio", pval_column = "pval",
+                              sig_colors = structure(alpha(grey.colors(4, start=0.95, end=0.1), 0.5), names=c("n.s.", "*", "**", "***")),
+                              sig_border_colors = structure(alpha(rep("#111111", 4), c(0, 1, 1, 1)), names=c("n.s.", "*", "**", "***"))) {
+  plot_data <- plot_data[, .(order_val = get(order_by),
+                user_set = get(user_set_column),
+                odds_ratio = get(odds_ratio_column),
+                term = get(term_column),
+                pval = get(pval_column)
+                )]
+
+  top_terms <- plot_data[order(-order_val),][,head(term, n=top_n),by=user_set][, unique(V1)]
+  plot_data <- plot_data[term %in% top_terms, ]
+  plot_data[, sig := pToSig(get(pval_column))]
+
+  p <- ggplot(plot_data, aes(x = user_set, y = factor(term, levels=top_terms))) +
+    geom_point(aes(size=odds_ratio, fill=sig, color=sig), shape=21) +
+    cowplot::theme_cowplot() + theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    ylab(NULL) + xlab(NULL) +
+    scale_size_binned(range = c(0.1, 6)) +
+    scale_fill_manual(values=sig_colors) +
+    scale_color_manual(values=sig_border_colors)
+  if(!is.null(plot_title)) p <- p + ggtitle(plot_title)
+
+  return(p)
+}
+
+dtToGr <- function(dt, chrom_col="chr", start_col="start", end_col="end", meta_cols=c()) {
+  arg_list <- list()
+  for(n in meta_cols) {
+    arg_list[[n]] <- dt[,get(n)]
+  }
+
+  arg_list$ranges <- IRanges(dt[,as.numeric(get(start_col))],dt[,as.numeric(get(end_col))])
+  arg_list$seqnames <- dt[,get(chrom_col)]
+
+  do.call(GRanges, args=arg_list)
+}
+
+grToDt <- function(gr, chrom_col="chr", start_col="start", end_col="end") {
+  dt <- data.table(chrom=as.character(seqnames(gr)), start=start(gr), end=end(gr))
+  setnames(dt, c(chrom_col, start_col, end_col))
+  dt <- cbind(dt, as.data.frame(GenomicRanges::elementMetadata(gr)))
+  dt
+}
+
+capFirst <- function(str) paste0(toupper(substr(str, 1, 1)), substr(str, 2, nchar(str)))
+
+liftOver <- function(gr, from, to) {
+  if(from!=to) {
+    # download liftOver chain file:
+    chnF <- file.path(genomes_root, paste0(from, "To", capFirst(to), ".over.chain"))
+    if(!file.exists(chnF)) {
+      dir.create(genomes_root, recursive = TRUE, showWarnings = FALSE)
+      download.file(paste0("https://hgdownload-test.gi.ucsc.edu/goldenPath/",from,"/liftOver/", basename(chnF), ".gz"), destfile=paste0(chnF,".gz"))
+      R.utils::gunzip(paste0(chnF,".gz"))
+    }
+
+    chn <- rtracklayer::import.chain(chnF)
+
+    #grl <- sapply(grl, function(x) { unlist(rtracklayer::liftOver(x, chain = chn)) })
+
+    gr <- unlist(rtracklayer::liftOver(gr, chain = chn))
+  }
+
+  return(gr)
+}
+
+writeDTasCollection <- function(dt, out_path, genome_from = genome_to, genome_to= "mm10", label_column="label", celltype_column=label_column, antibody_column=label_column) {
+  dt <- as.data.table(dt)
+
+  dt <- dt[is.finite(as.numeric(start)) & is.finite(as.numeric(end)), ]
+
+  dt[, f := file.path(out_path, "regions", paste0(get(label_column), ".bed.gz"))]
+  missing_files <- dt[,unique(f)]
+  missing_files <- missing_files[!file.exists(missing_files)]
+
+  if(length(missing_files) > 0) {
+    message(paste0("Writing ", length(missing_files), " missing BED files..."))
+    dir.create(file.path(out_path, "regions"), recursive = TRUE, showWarnings = FALSE)
+
+    if(genome_from != genome_to) {
+      meta_columns <- unique(c("f", label_column, antibody_column, celltype_column))
+      gr <- dtToGr(dt, meta_cols = meta_columns)
+      gr <- liftOver(gr, from = genome_from, to = genome_to)
+      dt <- grToDt(gr)
+    }
+
+    dt[f%in%missing_files, write.table(.SD[,.(chr, start, end)],
+                      file = f,
+                      sep = "\t",
+                      row.names = FALSE,
+                      quote = FALSE) ,
+        by=f]
+  }
+
+  message(sprintf("Writing region database metadata..."))
+  dt_summary <- dt[, .N, by=.(f,label=get(label_column), ab=get(antibody_column), ct=get(celltype_column))][file.exists(f), ]
+  fwrite(dt_summary[, .(filename = basename(f), size = N)], file = file.path(out_path, "sizes.txt"), sep = "\t")
+  fwrite(dt_summary[, .(cellType = ct, antibody = ab, filename = basename(f))], file = file.path(out_path, "index.txt"), sep = "\t")
+  fwrite(dt_summary[, .(collector = "Auto", date = format(Sys.time(), "%Y-%m-%d"), source = "Auto", description = "Auto")], file = file.path(out_path, "collection.txt"), sep = "\t")
+
+  dt_summary
+}
+
+writeRegionSetsAsCollection <- function(grl, out_path) {
+  dt <- rbindlist(sapply(names(grl), function(n) {
+    x <- grl[[n]]
+    data.table(chr=as.character(seqnames(x)), start=start(x), end=end(x))
+  }, simplify=FALSE), idcol="label")
+
+  dt_summary <- writeDTasCollection(dt, out_path)
+
+  return(dt_summary)
+}
+
+splitConcatenatedRegionDB <- function(in_file,
+                                      out_path = sub("\\.bed(\\.gz)?$", "", in_file),
+                                      chr_col = "V1",
+                                      start_col = "V2",
+                                      end_col = "V3",
+                                      lbl_col = "V4",
+                                      lbl_tf_ct_pattern = "^(.+):(.+)$",
+                                      ct_sep = ",") {
+
+  # Read input file, and identify chr:start-eend and label columns:
+  message("Reading input...")
+  dt <- fread(in_file)
+  dt <- dt[, .(chr=get(chr_col), start=get(start_col), end=get(end_col), lbl=as.factor(get(lbl_col)))]
+
+  # Split "lbl" column into transcription factor (TF) and cell type (ctype):
+  message("Extracting factors...")
+  if(!is.null(lbl_tf_ct_pattern)) {
+    dt[, tf := gsub(lbl_tf_ct_pattern, "\\1", lbl), by=lbl]
+    dt[, ctype := gsub(lbl_tf_ct_pattern, "\\2", lbl), by=lbl]
+  } else {
+    dt[, tf := "Class"]
+    dt[, ctype := lbl]
+  }
+
+  # For each unique concatenated "ctype"-string, deconcatenate it. This way we
+  # can look up the deconcatenated versions later, rather than doing the same
+  # operation many times -- that's a lot faster.
+  message("Splitting cell type column...")
+  ctype_map <- dt[, .(ct=unlist(tstrsplit(ctype, ct_sep, fixed=TRUE))), by=ctype]
+  # Join the tables (Cartesian product):
+  dt2 <- merge(
+    dt[, .(chr, start, end, tf, ctype)],
+    ctype_map,
+    by = "ctype", allow.cartesian=TRUE
+  )
+
+  dt2[, label := paste0(tf, "_", ct, ".bed")]
+  dt_summary <- writeDTasCollection(dt2, out_path, antibody_column = "tf", celltype_column = "ct")
+
+  return(dt_summary)
+}
+```
+
+
+# Create region databases
+
+<!--
+## ImmGen (mm10)
+
+Disabled: not used for the manuscript figures.
+
+```{r prep_immgen, eval=FALSE}
+if(!file.exists(file.path(db_root, "immgen", "collection.txt"))) {
+  peak_coords <- fread(file.path(db_root, "immgen", "immgen_coords.csv"))
+  peak_coords
+
+  peak_gr <- with(peak_coords, GRanges(chrom, IRanges(Summit-500, Summit+500)))
+  names(peak_gr) <- peak_coords$ImmGenATAC1219.peakID
+  peak_gr
+
+  peak_myeloid <- fread(file.path(db_root, "immgen", "immgen_myeloid_specific_peaks.csv"))
+
+  peak_myeloid_grl <- GRangesList(sapply(colnames(peak_myeloid), function(n) {
+    i <- intersect(peak_myeloid[,get(n)], names(peak_gr))
+    j <- intersect(peak_myeloid[,get(n)], names(peak_gr))
+    peak_gr[i]
+  }))
+
+  peak_myeloid_grl
+
+  writeRegionSetsAsCollection(peak_myeloid_grl, out_path = file.path("regionsets", "immgen"))
+}
+
+region_dbs[["immgen"]] <- LOLA::loadRegionDB(file.path(db_root), collections = "immgen")
+```
+-->
+
+
+## ReMap2022 (mm10)
+
+Extended Data Fig. 2A. Create a LOLA-compatible region set from the ReMap2022 non-redundant peaks (download `remap2022_nr_macs2_mm10_v1_0.bed.gz` into `resources/regionsets/ReMap/`, see `resources/README.md`):
+
+```{r prep_remap}
+if(!file.exists(file.path(db_root, "ReMap", "remap2022_nr_macs2_mm10_v1_0", "collection.txt"))) {
+  require_input(file.path(db_root, "ReMap", "remap2022_nr_macs2_mm10_v1_0.bed.gz"),
+                "download the ReMap2022 non-redundant peaks (mm10), see resources/README.md")
+
+  # Non-redundant version:
+  splitConcatenatedRegionDB(in_file = file.path(db_root, "ReMap", "remap2022_nr_macs2_mm10_v1_0.bed.gz"))
+
+  # Full version (not sure whether this would be needed):
+  # splitConcatenatedRegionDB(in_file = file.path(db_root, "ReMap", "remap2022_all_macs2_mm10_v1_0.bed.gz"))
+}
+
+region_dbs[["remap"]] <- LOLA::loadRegionDB(file.path(db_root, "ReMap")) #, "remap2022_nr_macs2_mm10_v1_0"
+```
+
+
+## ENCODE SCREEN (mm10, hg38)
+
+Not shown in the manuscript figures.
+
+https://screen.encodeproject.org/index/about
+https://downloads.wenglab.org/V3/mm10-cCREs.bed
+
+Create a LOLA-compatible region set (the bed files are downloaded automatically):
+
+```{r prep_encode_screen}
+cur_path <- file.path(db_root, "ENCODE_SCREEN")
+
+if(!file.exists(file.path(cur_path, "ENCODE_SCREEN_v3_mm10", "collection.txt"))) {
+  dir.create(cur_path, showWarnings = FALSE, recursive = TRUE)
+
+  f <- file.path(cur_path, "ENCODE_SCREEN_v3_mm10.bed")
+  if(!file.exists(f)) {
+    download.file("https://downloads.wenglab.org/Registry-V3/mm10-cCREs.bed", destfile = f)
+  }
+  splitConcatenatedRegionDB(in_file = f, lbl_col = "V6", lbl_tf_ct_pattern = NULL)
+
+
+  f <- file.path(cur_path, "ENCODE_SCREEN_v3_GRCh38.bed")
+  if(!file.exists(f)) {
+    download.file("https://downloads.wenglab.org/Registry-V3/GRCh38-cCREs.bed", destfile = f)
+  }
+  splitConcatenatedRegionDB(in_file = f, lbl_col = "V6", lbl_tf_ct_pattern = NULL)
+}
+
+region_dbs[["encode"]] <- LOLA::loadRegionDB(cur_path, collection = "ENCODE_SCREEN_v3_mm10") #, "remap2022_nr_macs2_mm10_v1_0"
+```
+
+
+
+## Custom macrophage-specific papers
+
+<!--
+### Heinz et al. (2010), Simple Combinations of Lineage-Determining Transcription Factors Prime cis-Regulatory Elements Required for Macrophage and B Cell Identities (mm8)
+
+Disabled: not used for the manuscript figures.
+
+https://doi.org/10.1016/j.molcel.2010.05.004
+https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE21512
+
+```{r heinz2010, eval=FALSE}
+n <- "heinz2010_GSE21512"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt <- rbindlist(sapply(list.files(file.path(db_root, "custom_macrophage_data", n), pattern = ".bed.gz", full.names = TRUE), fread, simplify = FALSE), idcol = "f")
+
+  dt[, ct := gsub("GSM\\d+_Sample\\d+\\.([^-]+)-(.+).bed.gz", "\\1", basename(f)), by=f]
+  dt[, ab := gsub("GSM\\d+_Sample\\d+\\.([^-]+)-(.+).bed.gz", "\\2", basename(f)), by=f]
+
+  dt[, ct := gsub("ThioMac", "Thio", gsub("KO$", "ko", gsub("cell", "", ct))), by=ct] # shorten labels
+  dt <- dt[!ab %in% c("input", "input-GW"), ] # remove input controls
+
+  dt[,.N,by=.(ct,ab)]
+  dt[, label := paste0(ct, "_", ab), by=.(ct,ab)]
+
+  writeDTasCollection(unique(dt[,.(chr=V1,start=V2,end=V3,ct,ab,label)]), genome_from = "mm8", out_path=file.path(db_root, "custom_macrophage_data", n), celltype_column="ct", antibody_column="ab")
+}
+```
+-->
+
+### Gosselin et al. (2014), Environment Drives Selection and Function of Enhancers Controlling Tissue-Specific Macrophage Identities (mm10)
+
+Fig. 3B. Download the `*.regions.txt.gz` files of the series (see `resources/README.md`) into `resources/regionsets/custom_macrophage_data/gosselin2014_GSE62826/`.
+
+https://doi.org/10.1016/j.cell.2014.11.023
+https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE62826
+
+```{r gosselin2014}
+n <- "gosselin2014_GSE62826"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  require_input(file.path(db_root, "custom_macrophage_data", n),
+                "download the *.regions.txt.gz files of GEO GSE62826, see resources/README.md")
+
+  dt <- rbindlist(sapply(list.files(file.path(db_root, "custom_macrophage_data", n), pattern = ".regions.txt.gz", full.names = TRUE), fread, simplify = FALSE), idcol = "f")
+
+  dt[, ct := gsub("GSM\\d+_([^\\.]+)\\.(.+)\\.(C57BL6|NOD|SPRET).regions.txt.gz", "\\1.\\3", basename(f)), by=f]
+  dt[, ab := gsub("GSM\\d+_([^\\.]+)\\.(.+)\\.(C57BL6|NOD|SPRET).regions.txt.gz", "\\2", basename(f)), by=f]
+
+  dt[, ct := gsub("Microglia", "Mglia", gsub("C57BL6", "BL6", ct)), by=ct] # shorten labels
+  dt[, ab := gsub(".notx", "", ab), by=ab] # shorten labels
+
+  dt[,.N,by=.(ct,ab)]
+  dt[, label := paste0(ct, "_", ab), by=.(ct,ab)]
+
+  # note: the name of the first column is the "track name=..." header line of the first file that is read
+  writeDTasCollection(unique(dt[,.(chr=`track name=BMDM.H3K27Ac.notx.C57BL6.regions type=bedGraph`,start=V2,end=V3,ct,ab,label)]), out_path=file.path(db_root, "custom_macrophage_data", n), celltype_column="ct", antibody_column="ab")
+}
+```
+
+<!--
+### Kaikkonen et al. (2013), Environment Drives Selection and Function of Enhancers Controlling Tissue-Specific Macrophage Identities (mm9)
+
+Disabled: not used for the manuscript figures.
+
+https://doi.org/10.1016/j.molcel.2013.07.010
+https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE48759
+
+```{r kaikkonen2013, eval=FALSE}
+n <- "kaikkonen2013_GSE48759"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt <- rbindlist(sapply(list.files(file.path(db_root, "custom_macrophage_data", n), pattern = ".regions.txt.gz", full.names = TRUE), fread, simplify = FALSE), idcol = "f")
+
+  dt[, ct := gsub("GSM\\d+_([^-]+)-(.+).regions.txt.gz", "\\1", basename(f)), by=f]
+  dt[, ab := gsub("GSM\\d+_([^-]+)-(.+).regions.txt.gz", "\\2", basename(f)), by=f]
+
+  dt[, ct := gsub("ThioMac", "Thio", ct), by=ct] # shorten labels
+  dt <- dt[!grepl("siCtl", ab), ]
+  dt[, ab := gsub("group", "grp", gsub("Inhibitors", "Inh", gsub("Flavopiridol", "Flavo", gsub("-notx", "", ab)))), by=ab] # shorten labels
+
+  dt[,.N,by=.(ct,ab)]
+  dt[, label := paste0(ct, "_", ab), by=.(ct,ab)]
+
+  writeDTasCollection(unique(dt[,.(chr,start,end,ct,ab,label)]), genome_from="mm9", out_path=file.path(db_root, "custom_macrophage_data", n), celltype_column="ct", antibody_column="ab")
+}
+```
+-->
+
+<!--
+### Ostuni et al. (2013), Latent Enhancers Activated by Stimulation in Differentiated Cells (mm9)
+
+Disabled: not used for the manuscript figures.
+
+https://doi.org/10.1016/j.cell.2012.12.018
+https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE38379
+
+```{r ostuni2013_GSE38379, eval=FALSE}
+n <- "ostuni2013_GSE38379"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt <- rbindlist(sapply(list.files(file.path(db_root, "custom_macrophage_data", n), pattern = ".bed.gz", full.names = TRUE), fread, simplify = FALSE), idcol = "f")
+
+  dt[, ct := gsub("GSM\\d+_([^_]+)_(.+).bed.gz", "\\1", basename(f)), by=f]
+  dt[, ab := gsub("GSM\\d+_([^_]+)_(.+).bed.gz", "\\2", basename(f)), by=f]
+
+  dt <- ct[ct!="WASHOUT", ]
+  dt[, ab := gsub("_input", "", gsub("_peaks", "", ab)), by=ab] # shorten labels
+
+  dt[,.N,by=.(ct,ab)]
+  dt[, label := paste0(ct, "_", ab), by=.(ct,ab)]
+
+  writeDTasCollection(unique(dt[,.(chr=V1,start=V2,end=V3,ct,ab,label)]), genome_from = "mm9", out_path=file.path(db_root, "custom_macrophage_data", n), celltype_column="ct", antibody_column="ab")
+}
+```
+
+Alternative using region sets from the supplementary table:
+
+```{r ostuni2013_mmc1, eval=FALSE}
+n <- "ostuni2013_mmc1"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt <- fread(file.path(db_root, "custom_macrophage_data", n, "mmc1_region_classes.csv"))
+  dt <- unique(rbind(dt[, .(chr, start, end, label = class)],
+                     dt[, .(chr, start, end, label = paste0(class_4h,".4h"))],
+                     dt[, .(chr, start, end, label = paste0(class_24h,".24h"))]))
+  writeDTasCollection(dt, genome_from = "mm9", out_path=file.path(db_root, "custom_macrophage_data", n))
+}
+```
+-->
+
+<!--
+### Fortelny et al. (2024), JAK-STAT signaling maintains homeostasis in T cells and macrophages (mm10)
+
+Disabled: not used for the manuscript figures.
+
+https://doi.org/10.1038/s41590-024-01804-1
+
+fortelny2024_mmc3.csv  fortelny2024_mmc5.csv
+
+```{r fortelny2024, eval=FALSE}
+n <- "fortelny2024_mmc"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt <- rbind(
+    fread(file.path(db_root, "custom_macrophage_data", n, "fortelny2024_mmc3.csv"))[,1:3],
+    fread(file.path(db_root, "custom_macrophage_data", n, "fortelny2024_mmc5.csv"))[,1:3]
+  )
+  dt[, c("chr", "start", "end") := tstrsplit(`Chromosomal region`, "[:-]")]
+
+  dt[, ct := c("CD8 T cell"="T", "Macrophage"="Mac", "B cell"="B", "NK cell"="NK", "Dendritic cell"="DC")[`Cell type`]]
+  dt[, label := gsub(" ", "_", paste(ct, Mutation))]
+
+  writeDTasCollection(dt, out_path=file.path(db_root, "custom_macrophage_data", n))
+}
+```
+-->
+
+<!--
+### Traxler et al. (2025), Integrated time-series analysis and high-content CRISPR screening delineate the dynamics of macrophage immune regulation (mm10)
+
+Disabled: not used for the manuscript figures.
+
+https://doi.org/10.1016/j.cels.2025.101346
+
+traxler2025_coords.csv  traxler2025_dar.csv  traxler2025_ts_clusters.csv
+
+```{r traxler2025, eval=FALSE}
+n <- "traxler2025_mmc"
+if(!file.exists(file.path(db_root, "custom_macrophage_data", n, "collection.txt"))) {
+  dt_coord <- fread(file.path(db_root, "custom_macrophage_data", n, "traxler2025_coords.csv"))
+  setkey(dt_coord, Region)
+
+  #dt1 <- fread(file.path(db_root, "custom_macrophage_data", n, "traxler2025_dar.csv"))
+  #dt1[, comp := gsub("_gamma", "g", gsub("_beta", "b", gsub("ida|eria| ", "", Comparison)))]
+  #dt1[, label := paste0(comp, "_", ifelse(LogFC>0, "UP", "DOWN"))]
+
+  dt2 <- melt(fread(file.path(db_root, "custom_macrophage_data", n, "traxler2025_ts_clusters.csv"))[, 1:7], id.vars="Region")
+  dt2[, comp := gsub("_gamma", "g", gsub("_beta", "b", gsub("ida|eria| ", "", variable)))]
+  dt2[, label := paste0(comp, "_C", value)]
+
+  #dt <- merge(rbind(dt1[, .(Region, label)], dt2[, .(Region, label)]), dt_coord, by="Region")
+
+  # only use the clusters:
+  dt <- dt <- merge(dt2[, .(Region, label)], dt_coord, by="Region")
+
+  writeDTasCollection(dt[, .(chr=Chromosome, start=Start, end=End, label)], out_path=file.path(db_root, "custom_macrophage_data", n))
+
+  rm(dt1, dt2, dt_coord, dt)
+}
+```
+-->
+
+
+### Load all custom data
+
+
+```{r load_custom}
+region_dbs[["custom_macrophage_data"]] <- LOLA::loadRegionDB(file.path(db_root, "custom_macrophage_data"), collections = c("gosselin2014_GSE62826"))
+```
+
+
+# Select region database(s)
+
+```{r merge_dbs}
+region_db <- region_dbs[[1]]
+for(db in region_dbs[-1]) {
+  region_db <- LOLA::mergeRegionDBs(region_db, db)
+}
+
+region_db$regionAnno[, description := paste(collection, gsub("(_peaks)?(.regions)?.(bed|txt|bedGraph)(.gz)?", "", filename))]
+
+rm(db)
+```
+
+
+# Load maturation-related chromatin regions
+
+DARs (day 13 versus day 11) in the four groups of Fig. 3A, exported by notebook `Figure_3A-D_rna-atac-integration`:
+
+```{r load_dars}
+input <- file.path(RESULTS_DIR, "Fig3_DAR_genomic-regions.tsv")
+require_input(input, "run notebook Figure_3A-D_rna-atac-integration first")
+dt <- fread(input)
+
+gr <- with(dt, GRanges(seqnames=paste0("chr",chr), ranges=IRanges(start=Start, end=End)))
+grl <- split(gr, f = paste0("cluster_", dt$group))
+
+grl
+```
+
+Background universe: all accessible regions of the ATAC-seq data set that are annotated to a gene:
+
+```{r load_universe}
+input <- file.path(RESULTS_DIR, "Fig3_universe_atac.tsv")
+require_input(input, "run notebook Figure_3A-D_rna-atac-integration first")
+dt <- fread(input)
+
+dt[, c("chr", "start", "end") := tstrsplit(peak_id, "_", fixed = TRUE, keep = 1:3)]
+
+univ <- with(dt[!is.na(SYMBOL)], GRanges(seqnames=paste0("chr",chr), ranges=IRanges(start=as.numeric(start), end=as.numeric(end))))
+
+univ
+```
+
+
+
+# Run enrichment analysis
+
+```{r run_lola}
+sel_grl <- grl
+
+res <- runLOLA(sel_grl, univ, region_db, cores=1)
+
+res[, pval := 10^(-pValueLog)]
+res[, padj := p.adjust(pval), by = collection]
+
+res[, userSet := factor(userSet, levels=rev(names(sel_grl)))]
+
+res[, term := gsub("_+$", "", gsub("^_+", "", gsub(collection, "", description))), by=collection]
+
+res
+```
+
+Table of results (Supplementary Table 4):
+
+```{r write_results}
+fwrite(res[, .("DAR cluster" = userSet,
+           Term = term,
+           Database = collection,
+           "Odds ratio" = sprintf("%.3f", oddsRatio),
+           A = support,
+           B = b,
+           C = c,
+           D = d,
+           "P-value" = sprintf("%.8f", pval),
+           "FDR-adj. P-value" = sprintf("%.8f", padj))],
+       file.path(RESULTS_DIR, "Fig3B-ED2A_LOLA_results.csv"))
+```
+
+
+# Plots
+
+Bar plots of the top enriched terms per DAR group and database (`gosselin2014_GSE62826`: Fig. 3B, `remap2022_nr_macs2_mm10_v1_0`: Extended Data Fig. 2A; the `ENCODE_SCREEN_v3_mm10` panel is not part of the manuscript figures).
+
+```{r bar_plots, fig.width=18, fig.height=16}
+enrichmentBarPlot <- function(plot_data,
+                              top_n = 8, order_by = "pValueLog",
+                              plot_title = NULL,
+                              user_set_column = "userSet", term_column = "term",
+                              odds_ratio_column = "oddsRatio", pval_column = "padj",
+                              sig_colors = c("n.s."  = "grey80", "*"   = "#a6cee3", "**"  = "#1f78b4", "***" = "#08306b"),
+                              sig_border_colors = sig_colors) {
+
+  plot_data <- plot_data[, .(order_val = get(order_by),
+                user_set = get(user_set_column),
+                odds_ratio = get(odds_ratio_column),
+                term = get(term_column),
+                pval = get(pval_column)
+                )]
+
+  plot_data <- plot_data[order(-order_val), head(.SD, n=top_n), by=user_set]
+  plot_data[, sig := pToSig(pval)]
+
+  p <- ggplot(plot_data, aes(x = odds_ratio, y = tidytext::reorder_within(term, odds_ratio, user_set))) +
+                geom_col(aes(fill=sig, color=sig, width = 0.75)) +
+                facet_wrap(~user_set, scales="free_y", ncol=1) +
+                cowplot::theme_cowplot() +
+                geom_text(aes(label = sig), hjust = 0, vjust = 0.5, size = 6, data = plot_data[sig!="n.s.", ]) +
+                ylab(NULL) + xlab("Odds ratio") +
+                scale_fill_manual(values=sig_colors) +
+                scale_color_manual(values=sig_border_colors) +
+                scale_x_continuous(expand = c(0, 0), limits = c(0, plot_data[, ceiling(max(odds_ratio) * 1.1)])) +
+                coord_cartesian(clip = "off") +
+                tidytext::scale_y_reordered(labels = function(x) gsub("_", " ", gsub("___.*$", "", x)))
+
+  if(!is.null(plot_title)) p <- p + ggtitle(plot_title)
+
+  return(p)
+}
+
+sel_res <- res[collection != "remap2022_nr_macs2_mm10_v1_0" | grepl("macro|micro|bmdm|hema|mono", cellType, ignore.case = T), ] # prioritize macrophage-related cell types for plotting
+
+collections <- sel_res[,unique(collection)]
+
+ps <- lapply(collections, function(collection_name) {
+  #p <- enrichmentDotPlot(res[collection==collection_name, ], top_n = 8, plot_title = collection_name)
+  #print(p)
+  #ggsave(file.path(RESULTS_DIR, paste0("Fig3B-ED2A_LOLA_", collection_name, "_dots.pdf")), plot=p, width=11, height=6)
+
+  p <- enrichmentBarPlot(sel_res[collection==collection_name, ], top_n = 10, plot_title = collection_name)
+  ggsave(file.path(RESULTS_DIR, paste0("Fig3B-ED2A_LOLA_", collection_name, "_bars.pdf")), plot=p, width=6, height=16)
+
+  return(p)
+})
+
+p <- patchwork::wrap_plots(ps, ncol = length(collections))
+print(p)
+ggsave(file.path(RESULTS_DIR, "Fig3B-ED2A_LOLA_ALL_bars.pdf"), plot=p, width=5*length(collections), height=14)
+
+```
+
+# Session info
+
+```{r session_info}
+sessionInfo()
+```

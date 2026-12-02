@@ -1,0 +1,748 @@
+---
+title: "Figure 2A-C - Maturation scores in the human multi-organ CD45+ immune cell atlas"
+author: "Maud Plaschka"
+date: "`r Sys.Date()`"
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = FALSE,
+                      dev = c("png", "pdf"))
+
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Setup
+```{r}
+library(Seurat)
+
+
+library(patchwork)
+library(dplyr)
+library(tidyverse)
+library(RColorBrewer)
+library(DT)
+library(viridis)
+library(gprofiler2)
+library(pheatmap)
+library(SCpubr)
+library(ggvenn)
+library(DESeq2)
+library(data.table)
+library(ggrastr)
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+```
+
+# Input
+
+We work with the immune subset of the HCA consorsium that can be downloaded [here](https://zenodo.org/records/10197112), from the [publication](https://www.nature.com/articles/s41597-024-03152-z#Sec9).
+
+We saved it locally under the `resources` folder, under the name `MultiOrgan_MetaAtlas_total_level3_qc.rds`.
+
+MultiOrgan_MetaAtlas_total_level3_qc.rds: an rds file containing a Seurat object 114275 cells (RNA integrated assays, PCA and UMAP reductions and quality metrics)
+
+162 loom files were downloaded from the 12 different projects of the HCA consortium. In more detail, we focused on 14 different organs: prostate gland, eye, heart, skeletal muscle organ, blood, liver, spleen, brain, kidney, colon, esophagus, lung, thymus, and bone marrow. The files were transformed into Seurat objects with the function as.Seurat() from Seurat package in R. After incorporating metadata information, each object was screened for immune cells based on the expression of the CD45 immune marker. Specifically, cells were considered immune cells if they exhibited at least one read of the PTPRC - CD45 surface marker gene. 
+
+All the files contain the following donor metadata variables:
+
+Tissue: Organ/tissues
+Project: Project of HCA
+Library_prep: single cell technology
+Sample_ID: assigned patient identifiers
+Tissue_part: specific location of the sampling
+Sex: the donor's sex
+Age: the donor's age
+percent.mt: Calculation of mitochondrial proportion
+percent.ribo: Calculation of ribosomal proportion
+annotation_level1: characterization of cells into the main immune compartments
+annotation_level2: focusing on each annotation_level1 category and performing in-depth characterization of the immune
+cells
+annotation_level3: focusing on the different subtypes of macrophages and the Tregs compartment
+The columns scDblFinder.class_rna, scDblFinder.score_rna,  scDblFinder.weighted_rna, scDblFinder.cxds_score_rna are related
+to metrics for doublet detection using scDblFinder
+The columns S.Score, G2M.Score and Phase are related to cell cycling
+
+```{r}
+data <- file.path(RESOURCES_DIR, "MultiOrgan_MetaAtlas_total_level3_qc.rds")
+srat <- readRDS(data)
+
+# Extract relevant metadata
+meta <- srat@meta.data %>%
+  dplyr::select(annotation_level1, annotation_level2)
+
+# Get unique level2 ordering grouped by level1
+lvl2_order <- meta %>%
+  distinct(annotation_level1, annotation_level2) %>%
+  arrange(annotation_level1, annotation_level2) %>%
+  pull(annotation_level2)
+
+# Reorder factor levels
+srat$annotation_level2 <- factor(
+  srat$annotation_level2,
+  levels = unique(lvl2_order)
+)
+
+```
+
+# Functions
+
+## do_ViolinPlot_mean
+
+`do_ViolinPlot_mean` shows violin plot of `score` or `feature` of interest
+
+- `object` is the name of the `Seurat` object
+- `group.by` is the name of the metadata to group the cells
+- `split.by` is the name of the metadata to group the cells
+- `feature` is the feature to be plotted
+
+```{r fig.width=20, fig.height=15, out.width='100%', results='asis'}
+
+do_ViolinPlot_mean <- function(object,feature, group.by, split.by){
+  df <- data.frame(
+    feature = FetchData(object = object, vars = feature),
+    group = FetchData(object = object, vars = group.by),
+    split = FetchData(object = object, vars = split.by)
+   ) 
+  
+  colnames(df) <- c("feature", "group", "split")
+ 
+  p <- ggplot(df, aes(x = group, y = feature, fill = group)) +
+  geom_violin()+
+  scale_fill_brewer(palette="Set3") + 
+  
+  facet_wrap(~split, ncol = length(unique(df$split)), scales = "free_x" ) +
+  theme_classic()  +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) 
+
+  return(p)
+}
+
+```
+
+
+## do_Feature_mean
+
+`do_Feature_mean` shows heatmap of mean expression of a feature grouped by a metadata.
+
+- `object` is the name of the `Seurat` object
+- `group.by` is the name of the metadata to group the cells
+- `feature` is the name of the gene to average the expression
+- `split.by` is the name of the metadata to split the heatmap
+- `facet.by` is the name of the metadata to facet the heatmap
+
+
+```{r fig.width=10, fig.height=4, out.width='100%'}
+do_Feature_mean <- function(object,feature, group.by, split.by, facet.by ) {
+    
+  df <- FetchData(object = object,
+                  vars = c(feature,
+                           group.by,
+                           split.by,
+                           facet.by)
+  ) 
+  
+  colnames(df) <- c("feature", "group", "split", "facet")
+
+
+  p <- ggplot(df, aes(x = group, y = split, fill = feature)) +
+    geom_tile(stat = "identity") +
+    scale_fill_viridis_c() +
+    theme_bw() +
+    theme(text = element_text(size = 20)) +
+    theme(axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5)) +
+    guides(fill = guide_colourbar(title = paste0(feature))) +
+  
+    facet_wrap(~facet, scales = "free_y", ncol = 1)
+
+  return(p)
+}
+
+```
+
+
+
+
+# Data visualization
+
+
+```{r  echo=TRUE, fig.height=15, fig.width=20, out.width='100%'}
+
+p1 <- SCpubr::do_DimPlot(sample = srat, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   group.by = "Tissue", 
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal() + NoLegend() + theme(text = element_text(size=20))
+
+
+p2 <- SCpubr::do_DimPlot(sample = srat, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   group.by = "annotation_level1", 
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal()  + theme(text = element_text(size=20)) + NoLegend()
+
+
+p3 <- SCpubr::do_DimPlot(sample = srat, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   split.by = "annotation_level2", 
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal()  + theme(text = element_text(size=20))
+
+
+
+```
+
+## tissue
+
+Cells have been dissociated from 12 different organs called here `tissue` (`r unique(srat$Tissue)`). 
+
+```{r  echo=TRUE, fig.height=5, fig.width=5, out.width='100%'}
+p1
+
+```
+
+
+## cell types
+
+```{r  echo=TRUE, fig.height=15, fig.width=20, out.width='100%'}
+p2
+p3
+```
+
+
+
+
+## Cell cycle score
+
+To later assess how the switch can be linked to senescence and/or cell cycle, we calculate here once cell cycle score.
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+# A list of cell cycle markers, from Tirosh et al, 2015, is loaded with Seurat.  We can
+# segregate this list into markers of G2/M phase and markers of S phase
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+srat <- CellCycleScoring(srat, s.features = s.genes, g2m.features = g2m.genes, set.ident = TRUE)
+
+```
+
+# Switch module scores - 3days versus 24h resting post differentiation 
+
+The switch is defined as the DEG while comparing BMDM after _3 days post seeding versus 1 day_ in the _untreated_ condition.
+
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+var <- list()
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+var$ref <- var$condition[2]
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+dds <- nbinomWaldTest(dds)
+
+res <- results(dds, contrast = c("condition", var$condition[1], var$ref))  
+res <- lfcShrink(dds, res = res, coef = paste0("condition_",var$condition[1], "_vs_", var$ref), type="apeglm")
+
+res$gene_name <- mcols(dds)$gene_name
+res$gene_id <- mcols(dds)$gene_id
+res$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+moduleRegs <- res %>% 
+  as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+DT::datatable(as.data.table(moduleRegs), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+```{r message=FALSE, warning=FALSE, fig.height=10, fig.width=10}
+
+switch_up <-  unique(moduleRegs$gene_name[moduleRegs$log2FoldChange >0])
+
+switch_down <-  unique(moduleRegs$gene_name[moduleRegs$log2FoldChange <0])
+
+```
+
+# Maturation scores in the HCA
+
+We calculated for each cell a module score based on the genes that are UP (`Switch.UP1`) or DOWN (`SWITCH.DOWN1`) upon the switch.
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+
+mouse_human_genes = read.csv("http://www.informatics.jax.org/downloads/reports/HOM_MouseHumanSequence.rpt",sep="\t")
+
+convert_mouse_to_human <- function(gene_list){
+
+  output = c()
+
+  for(gene in gene_list){
+    class_key = (mouse_human_genes %>% filter(Symbol == gene & Common.Organism.Name=="mouse, laboratory"))[['DB.Class.Key']]
+    if(!identical(class_key, integer(0)) ){
+      human_genes = (mouse_human_genes %>% filter(DB.Class.Key == class_key & Common.Organism.Name=="human"))[,"Symbol"]
+      for(human_gene in human_genes){
+        output = append(output,human_gene)
+      }
+    }
+  }
+
+  return (output)
+}
+
+
+
+UP  <- convert_mouse_to_human(switch_up)
+UP <- rownames(srat)[rownames(srat) %in% UP]
+UP <- list( "UP" = UP)
+srat <- AddModuleScore(srat, features = UP, name = "Switch.UP")
+
+DOWN  <- convert_mouse_to_human(switch_down)
+DOWN <- rownames(srat)[rownames(srat) %in% DOWN]
+DOWN <- list( "DOWN" = DOWN)
+srat <- AddModuleScore(srat, features = DOWN, name = "Switch.DOWN")
+
+
+```
+
+
+
+
+## Switch UP
+
+```{r Fig_2a, echo=TRUE, fig.height=6, fig.width=4, out.width='100%'}
+
+p <- SCpubr::do_FeaturePlot(sample = srat, 
+                   reduction = "umap", 
+                  label.color = "black",
+                   features =  "Switch.UP1", 
+                   font.size = 20,
+                   pt.size = 0.3,
+                  border.size = 6,
+                  order = TRUE) 
+
+
+p_rast <- ggrastr::rasterise(
+  p,
+  layers = 1,   # rasterize the first (point) layer
+  dpi = 600
+)
+
+p_rast
+
+```
+
+_Please clic right / Magnify image_
+
+
+```{r  echo=TRUE, fig.height=30, fig.width=15, out.width='100%'}
+do_Feature_mean(object = srat, feature = "Switch.UP1", group.by = "Tissue", split.by = "annotation_level2", facet.by = "annotation_level1")
+
+```
+
+## Switch DOWN
+
+```{r Fig_2b,  echo=TRUE, fig.height=6, fig.width=4, out.width='100%'}
+p <- SCpubr::do_FeaturePlot(sample = srat, 
+                   reduction = "umap", 
+                   label.color = "black", 
+                   features =  "Switch.DOWN1", 
+                   font.size = 20,
+                   pt.size = 0.5,
+                   border.size = 6) 
+
+
+p_rast <- ggrastr::rasterise(
+  p,
+  layers = 1,   # rasterize the first (point) layer
+  dpi = 600
+)
+
+p_rast
+
+```
+
+
+```{r  echo=TRUE, fig.height=30, fig.width=15, out.width='100%'}
+do_Feature_mean(object = srat, feature = "Switch.DOWN1", group.by = "Tissue", split.by = "annotation_level2", facet.by = "annotation_level1")
+
+```
+
+_Please clic right / Magnify image_
+
+
+# Subset of monocytes and macrophages
+
+We subset the `annotation_level1` that contain the following pattern `myeloid|progenitor`. 
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+s <- subset(srat, subset = annotation_level1 %in% unique(srat$annotation_level1[grepl("myeloid|progenitor", srat$annotation_level1)]))
+
+
+```
+
+We ended up with `r dim(s)[1]` myeloid and progenitor cells from `r length(unique(s$Tissue))` organs (`r unique(s$Tissue)`).
+
+```{r  echo=TRUE, fig.height=15, fig.width=15, out.width='100%'}
+
+p1 <- SCpubr::do_DimPlot(sample = s, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   group.by = "Tissue", 
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal()  + theme(text = element_text(size=20))
+
+
+
+p2 <- SCpubr::do_DimPlot(sample = s, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   group.by = "annotation_level1",
+                   split.by = "Tissue",
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal()  + theme(text = element_text(size=20))
+
+
+
+p3 <- SCpubr::do_DimPlot(sample = s, 
+                   reduction = "umap", 
+                   label = TRUE, 
+                   repel = TRUE, 
+                   label.color = "black", 
+                   legend.position = "none", 
+                   group.by = "annotation_level2", 
+                   font.size = 25,
+                   pt.size = 0.5) + theme_minimal()  + theme(text = element_text(size=20))
+
+
+
+```
+
+
+```{r  echo=TRUE, fig.height=6, fig.width=15, message=FALSE, warning=FALSE, out.width='100%'}
+p1|p3
+```
+
+```{r  echo=TRUE, fig.height=15, fig.width=15, out.width='100%'}
+p2
+
+```
+
+
+# Effect of the switch on the Mono-Mac differentiation
+
+The preliminary data obtained on the scRNA-Seq from iPSC derived macrophages differentiation (_Shoeb et al._) suggested an up-regulation of the switch along the monocyte to macrophage differentiation.
+
+Here, we will evaluated for each organs the `Switch.UP1` and `Switch.DOWN1` in monocytes and macrophages. 
+
+## SWITCH UP
+
+_Please clic right / Magnify image_
+
+```{r  echo=TRUE, fig.height=8, fig.width=20, message=FALSE, warning=FALSE, out.width='100%'}
+
+# order the `cell_type` from monocyte to macrophages
+
+do_ViolinPlot_mean(object = s, feature = "Switch.UP1", group.by = "annotation_level1", split.by = "Tissue")
+
+do_ViolinPlot_mean(object = s, feature = "Switch.UP1", group.by = "annotation_level2", split.by = "Tissue")
+
+```
+
+
+
+
+```{r  echo=TRUE, fig.height=5, fig.width=8, message=FALSE, warning=FALSE, out.width='30%'}
+for(t in c("brain","lung", "bone marrow")){
+  tmp <- subset(s, subset = Tissue == t)
+  p <- SCpubr::do_ViolinPlot(tmp, feature = "Switch.UP1", group.by = "annotation_level2")
+  p <- p + ggtitle(t)
+  print(p)
+}
+```
+
+## SWITCH DOWN
+
+_Please clic right / Magnify image_
+
+```{r  echo=TRUE, fig.height=5, fig.width=30, message=FALSE, warning=FALSE, out.width='100%'}
+do_ViolinPlot_mean(object = s, feature = "Switch.DOWN1", group.by = "annotation_level1", split.by = "Tissue")
+
+do_ViolinPlot_mean(object = s, feature = "Switch.DOWN1", group.by = "annotation_level2", split.by = "Tissue")
+
+
+```
+
+
+#### Conclusion: The switch that we observed might go along the monocyte --> macrophage differentiation for a subset of bone marrow macrophages only. 
+
+```{r  echo=TRUE, fig.height=5, fig.width=8, message=FALSE, warning=FALSE, out.width='30%'}
+for(t in c("brain","lung", "bone marrow")){
+  tmp <- subset(s, subset = Tissue == t)
+  p <- SCpubr::do_ViolinPlot(tmp, feature = "Switch.DOWN1", group.by = "annotation_level2")
+  p <- p + ggtitle(t)
+  print(p)
+}
+```
+
+
+
+
+# Switch UP and Down
+
+
+```{r  echo=TRUE, fig.height=8, fig.width=15, out.width='100%'}
+df <- data.frame(
+  Switch.UP1 = srat$Switch.UP1,
+  Switch.DOWN1 = srat$Switch.DOWN1,
+  Tissue = srat$Tissue,
+  anno = srat$annotation_level1
+  ) %>%
+  tibble::rownames_to_column("barcode") 
+
+df$anno <- factor(df$anno, levels = c("proliferative cells",
+                                      "progenitor cells",
+                                      "T-NK cells",
+                                      "plasmacytoid dendritic cells",
+                                      "plasma cells",
+                                      "B cells",
+                                      "myeloid cells"))
+
+ggplot(df, aes(x = Switch.UP1, y = Switch.DOWN1, colour = Tissue)) +
+  geom_point(size = 2) +
+  geom_abline(
+    intercept = -0.1, slope = 0.8,
+    color = "black", linetype = "dashed", linewidth = 1.5
+  ) +
+  facet_wrap(~ anno, nrow = 2) +
+  theme_minimal(base_size = 20) +
+  theme(
+    # Axis titles
+    axis.title.x = element_text(size = 24),
+    axis.title.y = element_text(size = 24),
+
+    # Axis tick labels
+    axis.text.x  = element_text(size = 18),
+    axis.text.y  = element_text(size = 18),
+
+    # Facet labels
+    strip.text   = element_text(size = 22, face = "bold"),
+
+    # Legend
+    legend.title = element_text(size = 20),
+    legend.text  = element_text(size = 18)
+  )
+
+percent <- NULL
+
+for(d in unique(srat$annotation_level1)){
+  tmp <- subset(srat, subset = annotation_level1 == d)
+  
+  if(dim(tmp)[2]>50) {
+
+  df <- data.frame(
+  Switch.UP1 = tmp$Switch.UP1,
+  Switch.DOWN1 = tmp$Switch.DOWN1
+  
+  ) %>%
+  tibble::rownames_to_column("barcode")%>% 
+    mutate(switch = case_when(
+    (Switch.DOWN1 < Switch.UP1 - 0.1) ~ 1,
+    .default = 0
+  )) %>%
+  summarise(percent = 100* mean(switch)) %>%
+    mutate(
+          stage = d)
+
+
+ percent <- percent %>%
+   rbind(df)
+  }
+  
+}
+
+percent 
+```
+
+
+
+```{r  echo=TRUE, fig.height=35, fig.width=35, out.width='100%'}
+df <- data.frame(
+  Switch.UP1 = srat$Switch.UP1,
+  Switch.DOWN1 = srat$Switch.DOWN1,
+  Tissue = srat$Tissue,
+  anno = srat$annotation_level1,
+  anno2 = srat$annotation_level2
+  ) %>%
+  tibble::rownames_to_column("barcode") %>%
+  filter(anno == "myeloid cells")
+
+
+ggplot(df, aes(x = Switch.UP1, y = Switch.DOWN1, colour = anno2)) +
+  geom_point(size = 3) +
+  geom_abline(
+    intercept = -0.1, slope = 0.8,
+    color = "blue", linetype = "dashed", linewidth = 1.5
+  ) +
+  facet_wrap(~ Tissue ) +
+  theme_minimal(base_size = 20) +
+  theme(
+    # Axis titles
+    axis.title.x = element_text(size = 24),
+    axis.title.y = element_text(size = 24),
+
+    # Axis tick labels
+    axis.text.x  = element_text(size = 18),
+    axis.text.y  = element_text(size = 18),
+
+    # Facet labels
+    strip.text   = element_text(size = 22, face = "bold"),
+
+    # Legend
+    legend.title = element_text(size = 20),
+    legend.text  = element_text(size = 18)
+  )
+
+
+
+```
+
+
+
+
+#### Conclusion: We identified a macrophage subpopulation that underwent the switch and exists _in vivo_, in human.
+
+
+For each macrophage, we assess the maturation (switch) status and summarize in one table the percentage of switch cell per `annotation_level2` and `Tissue`.
+
+
+```{r Fig_2c, echo=TRUE, fig.height=7, fig.width=15, out.width='100%', error = TRUE, message=FALSE, warning=FALSE}
+s <- subset(srat, subset = annotation_level1 %in% c("myeloid cells", "plasmacytoid dendritic cells"))
+
+percent <- NULL
+
+for(o in unique(s$Tissue)){
+ss <- subset(s, subset = Tissue == o )
+
+  for(d in unique(ss$annotation_level2)){
+  tmp <- subset(ss, subset = annotation_level2 == d)
+  
+  if(dim(tmp)[2]>50) {
+
+  df <- data.frame(
+  Switch.UP1 = tmp$Switch.UP1,
+  Switch.DOWN1 = tmp$Switch.DOWN1
+  
+  ) %>%
+  tibble::rownames_to_column("barcode")%>% 
+    mutate(switch = case_when(
+    (Switch.DOWN1 < Switch.UP1 - 0.1) ~ 1,
+    .default = 0
+  )) %>%
+  summarise(percent = 100* mean(switch),
+            n_cells = n()) %>%   
+    mutate(organ = o,
+          stage = d)
+
+df$stage <- factor(df$stage, levels = c("CD14+", "CD16+", "Macrophages_1", "Macrophages_2", "Macrophages_3", "Macrophages_4", "DC", "Plasmatocytoid DC", "Neutrophils", "Platelet"))
+ percent <- percent %>%
+   rbind(df)
+  }
+
+ 
+  }
+}
+
+
+
+
+ggplot(percent, aes(x = stage, y = organ, fill = percent)) +
+  geom_tile(stat = "identity", height = 1) +
+  scale_fill_viridis_c() +
+  theme_bw() +
+  theme(
+    text = element_text(size = 30),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+    strip.placement = "outside",               # Put strip on the outside
+    strip.background = element_blank(),        # Optional: remove background for cleaner look
+    strip.text.y.left = element_text(angle = 0)  # Optional: horizontal facet labels
+  ) +
+  guides(fill = guide_colourbar(title = "percentage of mature macrophage"))
+
+
+ggplot(percent, aes(x = stage, y = organ)) +
+  geom_point(aes(size = log2(n_cells), color = percent)) +
+  scale_color_viridis_c(name = "Percentage of mature macrophage") +
+  scale_size_area(max_size = 12, name = "Log2 (Number of cells)") +
+  theme_bw() +
+  theme(
+    text = element_text(size = 30),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5)
+  )
+
+
+table(s$Tissue, s$annotation_level2)
+
+```
+
+

@@ -1,0 +1,1069 @@
+---
+title: "Figure 4C-H - IFN-I response and transcriptional memory in immature and mature BMDMs"
+author: 'Maud Plaschka'
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(msigdbr)
+library(clusterProfiler)  # only for enrichment
+library(enrichplot)       # to visualize enrichment
+library(data.table)
+library(stringr)
+library(purrr)
+library(forcats)
+library(readr)
+library(tidyverse)
+library(GSVA)
+library(biomaRt)
+library(gridExtra)
+library(ggvenn)
+library(geneName)
+library(edgeR)
+library(ggVennDiagram)
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+cfg$col.logFC <- colorRampPalette(c("#ffffe5", "#fec44f", "#993404"))(100)
+
+cfg$col.time <- c("24h" = "#ffffcc",  # light yellow
+                  "3d"  = "#a1dab4")  
+
+cfg$col.group <- c("II_IFNs" = "#8c6bb1",
+               "ctr" = "#fed976",
+               "IFN_E" = "#e7298a")
+
+```
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+## Input
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+We load the `dds` object initialized in `00_DESeq_RNA-maturation_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+universe_rna <- rownames(dds)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+
+dds$condition <- relevel(dds$condition, ref = var$condition[2])
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$condition[2]))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+switch <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.data.table %>%
+  filter(is.finite(padj),
+         padj <  cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH )
+
+DT::datatable(switch, extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = c("Figure 1C"))
+
+```
+
+### IFN-I data
+
+We use the `dds` object initiated in `00_DESeq-RNA-IFN.Rmd` containing IFN stimulation data. 
+
+```{r message=FALSE, warning=FALSE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-IFN_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+sample <- colData(dds) %>%
+  as.data.frame() %>%
+  mutate(time = str_extract(names, "24h|3d|5d|7d"),
+         treatment = str_extract(names, "ctr|IFN_E|II_IFNs"), 
+         BR = str_extract(names, "BR1|BR2|BR3|BR4|BR5|BR6")) %>%
+  mutate(condition = paste0(treatment, "_", time) )
+
+
+```
+
+# Principal component analysis
+
+```{r fig.height=4, fig.width=5, include=FALSE, out.width='100%'}
+
+dgeObj <- DGEList(counts.keep)
+
+# Normalisation (important for PCA)
+dgeObj <- calcNormFactors(dgeObj)
+
+# log2 CPM with prior count
+logCPM <- cpm(dgeObj, log = TRUE, prior.count = 1)
+logCPM <- logCPM[,!grepl("II_IFNs", colnames(logCPM))]
+
+# PCA (samples = columns → transpose)
+pca <- prcomp(t(logCPM), center = TRUE, scale. = FALSE)
+
+pca_df <- data.frame(
+  Sample = sample$BR[!grepl("II_IFNs",rownames(sample))],
+  Dim1   = pca$x[, 1],   # PC1
+  Dim2   = pca$x[, 2],   # PC2
+  Dim3   = pca$x[, 3],   # PC3
+  Dim4   = pca$x[, 4],   # PC4
+  Group  = as.factor(sample$treatment[!grepl("II_IFNs",rownames(sample))]),
+  Shape  = as.factor(sample$time[!grepl("II_IFNs",rownames(sample))])
+)
+
+var_exp <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)), 1)
+
+```
+
+```{r Figure_4D, fig.height=3, fig.width=4, out.width='100%'}
+
+# Let's add a legend to the plot so we know which colours correspond to which cell type
+toplot <- pca_df %>%
+  mutate(
+    EllipseGroup = case_when(
+      Shape == "24h" ~ "24h",
+      Shape %in% c("3d", "5d", "7d") ~ "3–7d"
+    )
+  )
+
+# ---------------------------- Dim 1/2 -------------------------------------------
+ggplot(toplot, aes(Dim1, Dim2)) +
+
+  geom_point(
+    aes(colour = Group, shape = Shape),
+    size = 3
+  ) +
+
+  scale_colour_manual(values = cfg$col.group) +
+  scale_fill_manual(values = cfg$col.group) +
+
+  scale_linetype_manual(
+    values = c("24h" = "dashed", "3–7d" = "solid")
+  ) +
+
+  xlab(paste0("PCA1 \n", var_exp[1], " % variance")) +
+  ylab(paste0("PCA2 \n", var_exp[2], " % variance")) +
+  theme_minimal()
+
+
+```
+
+# Analysis 
+
+## day 11 - immature macrophages
+
+### single short term IFN response
+
+```{r message=FALSE, warning=FALSE}
+
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+var$treatment <- c("IFN_E" ,"ctr")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("24h")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+contrast_name
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+
+
+
+
+
+
+
+### two IFN stimulations
+
+```{r message=FALSE, warning=FALSE}
+
+var$treatment <- c("II_IFNs" ,"IFN_E")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+dds$condition <- relevel(dds$condition, ref = var$ref)
+res[[contrast_name]] <- run_DE(dds, contrast_vector  = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              
+              caption = contrast_name)
+
+```
+
+### Memory at day 11
+
+```{r message=FALSE, warning=FALSE}
+memory_list <- list()
+
+df1 <- moduleRegs[["II_IFNs_24h_vs_IFN_E_24h"]]
+df2 <- moduleRegs[["IFN_E_24h_vs_ctr_24h"]]
+memory_list[["d11"]]<- df1[! df1$gene_name %in% df2$gene_name,]
+
+
+DT::datatable(as.data.table(memory_list[["d11"]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              
+              caption = "memory day 11" )
+
+```
+
+
+
+
+## day 14 - mature macrophages
+
+### single short term IFN response
+
+```{r message=FALSE, warning=FALSE}
+
+var$treatment <- c("IFN_E" ,"ctr")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("3d")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+
+```{r message=FALSE, warning=FALSE}
+dds$condition <- relevel(dds$condition, ref = var$ref)
+res[[contrast_name]] <- run_DE(dds, contrast_vector  = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+               caption = contrast_name)
+
+```
+
+
+
+
+### two IFN stimulations
+
+```{r message=FALSE, warning=FALSE}
+
+var$treatment <- c("II_IFNs" ,"IFN_E")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+dds$condition <- relevel(dds$condition, ref = var$ref)
+res[[contrast_name]] <- run_DE(dds, contrast_vector  = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              
+              caption = contrast_name)
+
+```
+
+### Memory at day 14
+
+```{r message=FALSE, warning=FALSE}
+df1 <- moduleRegs[["II_IFNs_3d_vs_IFN_E_3d"]]
+df2 <- moduleRegs[["IFN_E_3d_vs_ctr_3d"]]
+memory_list[["d14"]]<- df1[! df1$gene_name %in% df2$gene_name,]
+
+DT::datatable(as.data.table(memory_list[["d14"]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              
+              caption = "memory day 14" )
+
+```
+
+
+## Combined list of I-stimulus genes = short IFN response genes for both timepoints
+
+Here we check the expression of genes that are DEG in the conditions I_IFN versus untreated at either day 11 or day 14.
+We want to check if the expected IFN genes are regulated at the same level and in the same direction before and after maturation.
+
+```{r , message=FALSE, warning=FALSE}
+
+combined <- dplyr::bind_rows( moduleRegs[["IFN_E_24h_vs_ctr_24h"]],  moduleRegs[["IFN_E_3d_vs_ctr_3d"]]) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(unique(time), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),            # take sign of most extreme value
+    rownames = first(rownames),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  )%>%
+  mutate(cluster = case_when(
+    timepoint == "24h" & log2FoldChange > 0 ~ "IFN_i",
+    timepoint == "24h" & log2FoldChange < 0 ~ "IFN_ii",
+    timepoint == "24h, 3d" & log2FoldChange > 0 ~ "IFN_iii",
+    timepoint == "24h, 3d" & log2FoldChange < 0 ~ "IFN_iv",
+    timepoint == "3d" & log2FoldChange > 0 ~ "IFN_v",
+    timepoint == "3d" & log2FoldChange < 0 ~ "IFN_vi",
+  ))
+
+DT::datatable(as.data.table(combined), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "Figure 4E - DE analysis")
+
+IFN_sets <- combined %>%
+  dplyr::select(gene_name, cluster)
+
+dir.create(file.path(RESULTS_DIR, "gene-sets"), showWarnings = FALSE, recursive = TRUE)
+readr::write_csv(IFN_sets, file.path(RESULTS_DIR, "gene-sets", "IFN_sets.csv"))  # used by Figure_ED3D
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows( moduleRegs[["IFN_E_24h_vs_ctr_24h"]],  moduleRegs[["IFN_E_3d_vs_ctr_3d"]]) %>%
+  dplyr::select(gene_id, time, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = time,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+# we order the genes based on the logFC at day 10 --> day 13
+
+logFC_ordered <- logFC %>%
+  mutate(
+    tier = dplyr::case_when(
+      !is.na(`24h`) & is.na(`3d`)  ~ 1,
+      !is.na(`24h`) & !is.na(`3d`)  ~ 2,
+      !is.na(`3d`) & is.na(`24h`) ~ 3,
+      TRUE ~ 3
+    ),
+    # use this for descending sorting later
+    sort_value = dplyr::case_when(
+      tier == 1 ~ `24h`,
+      tier == 2 ~ `24h`,
+      tier == 3 ~ `3d`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  arrange(tier, desc(sort_value)) %>%
+  dplyr::select(-tier, -sort_value)
+
+```
+
+
+```{r Figure_4E_v1, echo=TRUE, fig.height=12, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl("3d_ctr|24h_ctr|24h_I_IFN_E|3d_I_IFN_E|24h_II_IFNs|3d_II_IFNs", rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "treatment")])
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+df_col <- df_col[order(df_col$treatment, df_col$time),]
+df_col$time <- factor(df_col$time, levels = c("24h", "3d"))
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order,  rownames(df_col)] + 1)
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c("Jun", "H2-Aa", "C1qc", "H2-Ab1", "Fcrls", "H2-Q2", "Bax", "Mef2c", "Traf2", "Pou2f2", "Nfe2l2", "Bcl3", "Cbx4",
+                    "Tnf", 
+                    "Mrc1",
+                    "Tmem176a", "Serpinb1a", "Ctbp1", "Mif", "Ezh2", "Suv39h1", "Dnmt1", "Cbx3", "Cbx1",
+                    "Stat1", "Stat2", "Irf7", "Irf9", "Irf1",
+                    "Isg15", "Ifit1", "Ifit2", "Ifit3",
+                    "Ifitm1", "Ifitm2", "Ifitm3",
+                    "Mx1", "Mx2",
+                    "Oas1a", "Oas1b", "Oas1c", "Oas2", "Oas3",
+                    "Rnasel", "Rsad2", "Usp18", "Bst2",
+                    "Cxcl9", "Cxcl10", "Ccl5", "Ccl2",
+                    "Tap1", "Tap2", "Psmb8", "Psmb9",
+                    "Ddx58", "Ifih1", "Zbp1", "Eif2ak2",
+                    "Trim21", "Trim25", "Cd274"
+)
+
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 10,
+  cellheight = 0.3,
+  fontsize_row = 4,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  annotation_colors = list(time = cfg$col.time, treatment = cfg$col.group ),
+  fontsize = 18,
+  main = paste0("IFN response genes", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+  
+)
+
+
+
+```
+
+
+```{r Figure_4E_v2, echo=TRUE, fig.height=12, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl("3d_ctr|24h_ctr|24h_I_IFN_E|3d_I_IFN_E", rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "treatment")])
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E"))
+df_col <- df_col[order(df_col$treatment, df_col$time),]
+df_col$time <- factor(df_col$time, levels = c("24h", "3d"))
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E"))
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order,  rownames(df_col)] + 1)
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c("Jun", "H2-Aa", "C1qc", "H2-Ab1", "Fcrls", "H2-Q2", "Bax", "Mef2c", "Traf2", "Pou2f2", "Nfe2l2", "Bcl3", "Cbx4",
+                    
+  "Tnf", "Mrc1", "Tmem176a", "Serpinb1a", "Ctbp1", "Mif", "Ezh2", "Suv39h1", "Dnmt1", "Cbx3", "Cbx1",
+   "Stat1", "Stat2", "Irf7", "Irf9", "Irf1",
+  "Isg15", "Ifit1", "Ifit2", "Ifit3",
+  "Ifitm1", "Ifitm2", "Ifitm3",
+  "Mx1", "Mx2",
+  "Oas1a", "Oas1b", "Oas1c", "Oas2", "Oas3",
+  "Rnasel", "Rsad2", "Usp18", "Bst2",
+  "Cxcl9", "Cxcl10", "Ccl5", "Ccl2",
+  "Tap1", "Tap2", "Psmb8", "Psmb9",
+  "Ddx58", "Ifih1", "Zbp1", "Eif2ak2",
+  "Trim21", "Trim25", "Cd274"
+)
+
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 10,
+  cellheight = 0.3,
+  fontsize_row = 4,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  annotation_colors = list(time = cfg$col.time, treatment = cfg$col.group ),
+  fontsize = 18,
+  main = paste0("IFN response genes", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+  
+)
+
+```
+
+
+
+## Combined list of memory genes for both timepoints
+
+Here, we focus on genes that are only regulated after 2 IFN stimuli but not part of IFN short term response. 
+We call this genes memory genes.
+Memory is defined as the DEGs comparing 2 stimulation with IFNs versus the single IFN short term response (4h) and excluding IFN short term response genes. 
+
+
+```{r message=FALSE, warning=FALSE}
+
+combined <- dplyr::bind_rows(memory_list) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(unique(time), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),            # take sign of most extreme value
+    rownames = first(rownames),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  )
+
+DT::datatable(as.data.table(combined), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows(memory_list) %>%
+  dplyr::select(gene_id, time, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = time,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+
+# we order the genes based on the logFC at day 10 --> day 13
+
+logFC_ordered <- logFC %>%
+  mutate(
+    tier = dplyr::case_when(
+      !is.na(`24h`) & is.na(`3d`)  ~ 1,
+      !is.na(`24h`) & !is.na(`3d`)  ~ 2,
+      !is.na(`3d`) & is.na(`24h`) ~ 3,
+      TRUE ~ 3
+    ),
+    # use this for descending sorting later
+    sort_value = dplyr::case_when(
+      tier == 1 ~ `24h`,
+      tier == 2 ~ `24h`,
+      tier == 3 ~ `3d`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  arrange(tier, desc(sort_value)) %>%
+  dplyr::select(-tier, -sort_value)
+
+
+```
+
+
+```{r fig_4H,  echo=TRUE, fig.height=10, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl("ctr", rownames(colData(dds)))& grepl("24h|3d", rownames(colData(dds)))],
+  rownames(colData(dds))[grepl("_I_IFN_E", rownames(colData(dds))) & grepl("24h|3d", rownames(colData(dds)))],
+  rownames(colData(dds))[grepl("_II_IFNs", rownames(colData(dds))) & grepl("24h|3d", rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "treatment")])
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+df_col <- df_col[order(df_col$treatment, df_col$time),]
+df_col$time <- factor(df_col$time, levels = c("24h", "3d"))
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order,  rownames(df_col)] + 1)
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c("Jun", "H2-Aa", "C1qc", "H2-Ab1", "Fcrls", "H2-Q2", "Bax", "Mef2c", "Traf2", "Pou2f2", "Nfe2l2", "Bcl3", "Cbx4",
+                    
+                    "Tnf", 
+                    
+                    "Mrc1",
+                    "Tmem176a", "Serpinb1a", "Ctbp1", "Mif", "Ezh2", "Suv39h1", "Dnmt1", "Cbx3", "Cbx1")
+
+labels_row <- ifelse(gene_symbols$gene_name %in% gene_symbols$gene_name,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 20,
+  cellheight = 4,
+  fontsize_row = 4,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  annotation_colors = list(time = cfg$col.time, treatment = cfg$col.group),
+  fontsize = 18,
+  main = paste0("IFN memory", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+  
+)
+
+
+
+
+```
+
+```{r Figure_4G, fig.height=8, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+geneset <- list()
+
+geneset[["memory d11"]] <-
+  combined |>
+  dplyr::filter(
+    timepoint %in% c("24h", "24h, 3d")
+  ) |>
+  dplyr::distinct(gene_name) |>
+  dplyr::pull(gene_name)
+
+geneset[["memory d14"]] <-
+  combined |>
+  dplyr::filter(
+    timepoint %in% c("3d", "24h, 3d")
+  ) |>
+  dplyr::distinct(gene_name) |>
+  dplyr::pull(gene_name)
+
+
+
+ggVennDiagram(geneset, label = "count" , relative_height = 0.5)
+             
+```
+
+# Analysis memory versus maturation 
+
+Here, we want to test the overlap between (i) genes that are up/down regulated during the maturation step as defined in Figure 1C with (ii) memory genes.
+
+
+```{r message=FALSE, warning=FALSE}
+
+combined_ordered <- dplyr::bind_rows(memory_list) %>%
+  dplyr::select(gene_id, gene_name, time, log2FoldChange) %>%
+  dplyr::distinct() %>%
+  tidyr::pivot_wider(
+    names_from = time,
+    values_from = log2FoldChange
+  ) %>%
+  dplyr::mutate(
+    # --- switch membership ---
+    maturation_gene = gene_id %in% switch$gene_id,
+
+    # --- same tier logic as before ---
+    tier = dplyr::case_when(
+      !is.na(`24h`) & is.na(`3d`) ~ 1,
+      !is.na(`24h`) & !is.na(`3d`) ~ 2,
+      !is.na(`3d`) & is.na(`24h`) ~ 3,
+      TRUE ~ 3
+    ),
+
+    # --- sorting value ---
+    sort_value = dplyr::case_when(
+      tier %in% c(1, 2) ~ `24h`,
+      tier == 3 ~ `3d`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  dplyr::arrange(
+    desc(maturation_gene),   # ✅ switch genes FIRST
+    tier,
+    desc(sort_value)
+  )
+
+```
+
+
+```{r fig_4H_v2,  echo=TRUE, fig.height=10, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- combined_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl("ctr", rownames(colData(dds)))& grepl("24h|3d", rownames(colData(dds)))],
+  rownames(colData(dds))[grepl("_I_IFN_E", rownames(colData(dds))) & grepl("24h|3d", rownames(colData(dds)))],
+  rownames(colData(dds))[grepl("_II_IFNs", rownames(colData(dds))) & grepl("24h|3d", rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "treatment")])
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+df_col <- df_col[order(df_col$treatment, df_col$time),]
+df_col$time <- factor(df_col$time, levels = c("24h", "3d"))
+df_col$treatment <- factor(df_col$treatment, levels = c("ctr", "IFN_E", "II_IFNs"))
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order,  rownames(df_col)] + 1)
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+# gene annotations
+gene_symbols <- combined_ordered %>%
+  dplyr::select(gene_id, gene_name, maturation_gene)
+
+
+# label only switch genes (or change to your preference)
+labels_row <- gene_symbols$gene_name
+  
+
+
+gap_pos <- sum(gene_symbols$maturation_gene)
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 20,
+  cellheight = 4,
+  fontsize_row = 4,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  annotation_colors = list(time = cfg$col.time, treatment = cfg$col.group),
+  fontsize = 18,
+  main = paste0("IFN memory", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+  gaps_row = gap_pos
+)
+
+
+
+
+```
+
+
+
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```
+

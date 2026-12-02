@@ -1,0 +1,403 @@
+---
+title: "Figure 1I and Extended Data Fig. 1F - Maturation signature in Kupffer cell development and replenishment (Bonnardel et al. 2019)"
+author: 'Maud Plaschka'
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+This notebook scores the maturation-UP / maturation-DOWN signature (day 3 versus day 1 of untreated BMDM culture, see `Figure_1C_maturation-signature`) with ssGSEA in the public Kupffer cell microarray dataset of Bonnardel et al. (*Immunity* 2019, [GSE135788](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE135788)): embryonic development of Kupffer cells (Extended Data Fig. 1F) and replenishment after Kupffer cell depletion (Fig. 1I).
+
+**Input:** `results/00_DESeq_RNA-maturation_init.rds` (notebook `00_DESeq-RNA-maturation_init`) and `resources/Kupffer_GSE135788_series_matrix.txt` (see `resources/README.md`).
+
+# Configuration set-up
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(data.table)
+library(stringr)
+library(readr)
+library(tidyverse)
+library(GSVA)
+library(GEOquery)
+
+library(mogene10sttranscriptcluster.db)
+library(AnnotationDbi)
+
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+
+```
+
+
+# input
+
+## Switch signature from our RNA-Seq, untreated day 3 versus 1
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+require_input(input, "run notebook 00_DESeq-RNA-maturation_init first")
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+var$ref <- var$condition[2]
+
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+dds <- nbinomWaldTest(dds)
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- results(dds, contrast = c("condition", var$condition[1], var$ref))  
+# the use of results with contrast additionally set to 0 the estimated LFC in a comparison of two groups, where all of the counts in the two groups are equal to 0 (while other groups have positive counts)
+#res_BvsU_24 <- lfcShrink(dds, res = res_BvsU_24, contrast = list("condition", "conditionI_IFN_B_24h", "conditionctr_24h"), type="ashr")
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- lfcShrink(dds, res = res[[paste0(var$condition[1], "_vs_", var$ref)]], coef = paste0("condition_",var$condition[1], "_vs_", var$ref), type="apeglm")
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$gene_name <- mcols(dds)$gene_name
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$gene_id <- mcols(dds)$gene_id
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+switch <- res[[paste0(var$condition[1], "_vs_", var$ref)]][is.finite(res[[paste0(var$condition[1], "_vs_", var$ref)]]$padj) &
+                                                                                                              res[[paste0(var$condition[1], "_vs_", var$ref)]]$padj < cfg$P_THRESH &
+                                                                                                              abs(res[[paste0(var$condition[1], "_vs_", var$ref)]]$log2FoldChange) > cfg$LFC_THRESH, ]
+
+
+DT::datatable(as.data.frame(switch), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+## [Bonnardel et al. _Immunity_ (2019)](https://pubmed.ncbi.nlm.nih.gov/31561945/)
+
+Microarray data of Kupffer cell development during embryogenesis and after depletion. The series matrix can be downloaded from [GEO](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE135788).
+
+
+```{r echo=TRUE}
+input <- file.path(RESOURCES_DIR, 'Kupffer_GSE135788_series_matrix.txt')
+require_input(input, "download the series matrix of GSE135788, see resources/README.md")
+
+
+# Load the series matrix file
+
+gse <- parseGEO(input)
+
+# Expression matrix
+expr <- exprs(gse)
+
+# Sample metadata (phenoData)
+meta <- pData(gse)
+
+# gene name conversion
+
+probes <- rownames(expr)
+
+gene_map <- AnnotationDbi::select(
+    mogene10sttranscriptcluster.db,
+    keys = probes,
+    columns = c("SYMBOL", "GENENAME"),
+    keytype = "PROBEID"
+)
+
+expr_annot <- merge(gene_map, expr, by.x = "PROBEID", by.y = "row.names")
+expr_annot <- expr_annot %>%
+    mutate(across(-c(PROBEID, SYMBOL, GENENAME), as.numeric))
+
+# Remove gene (probes) replicates and keep only the max
+expr_collapse <- expr_annot %>%
+    as_tibble() %>%
+    filter(!is.na(SYMBOL)) %>%
+    group_by(SYMBOL) %>%
+    summarise(across(where(is.numeric), max))
+
+# add sample info
+titles <- meta$title
+names(titles) <- meta$geo_accession
+
+expr_annot_named <- expr_collapse %>%
+    rename_with(~ titles[.x], .cols = intersect(colnames(expr_collapse), names(titles)))
+
+# prepare dataframe for ssGSEA
+expr_mat <- as.data.frame(expr_annot_named)
+rownames(expr_mat) <- expr_mat$SYMBOL
+expr_mat$SYMBOL <- NULL
+expr_mat <- as.matrix(expr_mat)
+
+```
+# Analysis
+
+## ssGSEA switch scores
+
+```{r echo=TRUE}
+
+gene_list <- list("Score.UP" = unique(switch$gene_name[switch$log2FoldChange > 0]),
+                  "Score.DOWN" = unique(switch$gene_name[switch$log2FoldChange < 0]))
+
+
+#  Create the parameter object for ssgsea
+param <- ssgseaParam(exprData = expr_mat, geneSets = gene_list)
+
+#  Run GSVA (or ssgsea)
+gsva_result <- gsva(param, verbose = TRUE)
+
+#  Extract results
+
+
+result <- gsva_result %>%
+  as.data.frame() %>%
+  rownames_to_column("score_type") %>%
+  pivot_longer(
+    cols = -score_type,
+    names_to = "sample",
+    values_to = "score"
+  ) %>%
+  mutate(
+    score = round(score, 1),
+    sample_clean = str_replace(sample, "_mac", "")   # 🟢 remove unwanted '_mac'
+  ) %>%
+  separate(
+    sample_clean,
+    into = c("sample",  "stage", "replicate"),
+    sep = "_",
+    fill = "right",     # 🟢 important: fills missing fields with NA
+    extra = "merge"     # 🟢 merges extra fields instead of dropping them
+  ) %>%
+  group_by(score_type, sample, stage) %>%
+  summarise(
+    mean_score = mean(score, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+result$sample <- factor(result$sample, levels = c(
+  "Yolk sac macrophages at day 11 of embryogenesis yolkSac",
+  "Clec4f- macrophages at day 12 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 15 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 17 of embryogenesis C4neg",
+  "Clec4f+ macrophages at day 17 of embryogenesis C4pos", 
+  "Clec4f+ macrophages at day 18 of embryogenesis C4pos",
+  "Kupffer cells at day of birth KC",
+  
+  "Monocytes 1 day after Kupffer cell depletion mono",
+  "F4/80+ macrophages 3 days after Kupffer cell depletion F4-80pos",
+  "Clec4f+ macrophages 7 days after Kupffer cell depletion C4pos"
+))
+
+```
+
+
+```{r Extended_Data_Fig_1F, echo=TRUE, fig.width= 8, fig.height=10}
+
+
+ggplot(result[result$sample %in% c(
+  "Yolk sac macrophages at day 11 of embryogenesis yolkSac",
+  "Clec4f- macrophages at day 12 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 15 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 17 of embryogenesis C4neg",
+  "Clec4f+ macrophages at day 17 of embryogenesis C4pos", 
+  "Clec4f+ macrophages at day 18 of embryogenesis C4pos",
+  "Kupffer cells at day of birth KC"),], aes(x = score_type, y = (sample), fill = mean_score)) +
+  geom_tile(stat = "identity", height = 1) +
+    geom_text(aes(label = round(mean_score, 2)), size = 5) +
+
+  scale_fill_viridis_c() +
+  theme_bw() +
+  theme(
+    text = element_text(size = 10),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+    strip.placement = "outside",               # Put strip on the outside
+    strip.background = element_blank(),        # Optional: remove background for cleaner look
+    strip.text.y.left = element_text(angle = 0)  # Optional: horizontal facet labels
+  ) +
+  guides(fill = guide_colourbar(title = "Residency score")) 
+  
+```
+
+
+```{r Figure_1I, echo=TRUE, fig.width= 8, fig.height=5}
+
+
+ggplot(result[!result$sample %in% c(
+  "Yolk sac macrophages at day 11 of embryogenesis yolkSac",
+  "Clec4f- macrophages at day 12 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 15 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 17 of embryogenesis C4neg",
+  "Clec4f+ macrophages at day 17 of embryogenesis C4pos", 
+  "Clec4f+ macrophages at day 18 of embryogenesis C4pos",
+  "Kupffer cells at day of birth KC"),], aes(x = score_type, y = (sample), fill = mean_score)) +
+  geom_tile(stat = "identity", height = 1) +
+    geom_text(aes(label = round(mean_score, 2)), size = 5) +
+
+  scale_fill_viridis_c() +
+  theme_bw() +
+  theme(
+    text = element_text(size = 10),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+    strip.placement = "outside",               # Put strip on the outside
+    strip.background = element_blank(),        # Optional: remove background for cleaner look
+    strip.text.y.left = element_text(angle = 0)  # Optional: horizontal facet labels
+  ) +
+  guides(fill = guide_colourbar(title = "Residency score")) 
+  
+```
+
+
+## Heatmap of maturation UP genes
+
+
+```{r echo=TRUE, fig.height=20, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+
+
+df_col <- tibble(col = colnames(expr_mat)) %>%
+  mutate(col = str_replace(col, "_mac", "")) %>%   # remove "_mac" anywhere it occurs
+  separate(
+    col,
+    into = c("sample", "stage", "replicate"),
+    sep = "_",
+    fill = "right",
+    extra = "merge"
+  ) %>%
+  mutate(sample = factor(sample, levels = c(
+  "Yolk sac macrophages at day 11 of embryogenesis yolkSac",
+  "Clec4f- macrophages at day 12 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 15 of embryogenesis C4neg", 
+  "Clec4f- macrophages at day 17 of embryogenesis C4neg",
+  "Clec4f+ macrophages at day 17 of embryogenesis C4pos", 
+  "Clec4f+ macrophages at day 18 of embryogenesis C4pos",
+  "Kupffer cells at day of birth KC",
+  
+  "Monocytes 1 day after Kupffer cell depletion mono",
+  "F4/80+ macrophages 3 days after Kupffer cell depletion F4-80pos",
+  "Clec4f+ macrophages 7 days after Kupffer cell depletion C4pos"
+))) 
+
+rownames(df_col) <- colnames(expr_mat)
+
+df_col <- df_col %>%
+  arrange(sample)
+
+toplot <- log2(expr_mat[ rownames(expr_mat) %in% unique(switch$gene_name[switch$log2FoldChange > 0] ), rownames(df_col)]+1)
+
+# calculate percentile per row to threshold
+q <- apply(toplot, 1, FUN = function(x){
+  quantile(x, probs = c(cfg$percentile[1],cfg$percentile[2]))})
+for(i in 1:dim(toplot)[1]){
+  toplot[i,] <- sapply(toplot[i,],  FUN = function(x){
+    if(x < q[1,i]){x <- q[1,i]}
+    if(x > q[2,i]){x <- q[2,i]}
+    else{x <- x}
+  })
+}
+
+
+# Call pheatmap
+pheatmap::pheatmap(toplot,
+  show_rownames = FALSE,
+  show_colnames = TRUE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  scale = "row",
+  cluster_cols = FALSE,
+  cluster_rows = TRUE,
+  
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 14,
+  main = "Maturation UP",
+  border_color = NA)
+
+
+```
+
+
+## Heatmap of maturation DOWN genes
+
+
+```{r echo=TRUE, fig.height=20, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+
+
+toplot <- log2(expr_mat[ rownames(expr_mat) %in% unique(switch$gene_name[switch$log2FoldChange < 0] ), rownames(df_col)]+1)
+
+# calculate percentile per row to threshold
+q <- apply(toplot, 1, FUN = function(x){
+  quantile(x, probs = c(cfg$percentile[1],cfg$percentile[2]))})
+for(i in 1:dim(toplot)[1]){
+  toplot[i,] <- sapply(toplot[i,],  FUN = function(x){
+    if(x < q[1,i]){x <- q[1,i]}
+    if(x > q[2,i]){x <- q[2,i]}
+    else{x <- x}
+  })
+}
+
+
+# Call pheatmap
+pheatmap::pheatmap(toplot,
+  show_rownames = FALSE,
+  show_colnames = TRUE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  scale = "row",
+  cluster_cols = FALSE,
+  cluster_rows = TRUE,
+  
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 14,
+  main = "Maturation DOWN",
+  border_color = NA)
+
+
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```

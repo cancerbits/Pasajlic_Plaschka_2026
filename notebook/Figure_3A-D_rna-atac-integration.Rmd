@@ -1,0 +1,908 @@
+---
+title: "Figure 3A, 3D and Extended Data Fig. 2B - Integration of RNA-seq and ATAC-seq during macrophage maturation"
+author: "Maud Plaschka"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+Integration of differential gene expression (RNA-seq, untreated BMDMs day 3 versus day 1) and differential chromatin accessibility (ATAC-seq, same contrast).
+Differentially accessible regions (DARs) are assigned to four groups (open/closed x promoter/distal), shown as heatmap with distance to the TSS (Fig. 3A), the RNA versus ATAC log2 fold changes are compared (Fig. 3D) and transcription-factor binding enrichment (ChEA 2022) is computed per DAR group (Extended Data Fig. 2B).
+
+**Input:** `results/00_DESeq_RNA-maturation_init.rds` and `results/00_DESeq_ATAC-maturation_init.rds` (notebooks `00_DESeq-RNA-maturation_init` and `00_DESeq-ATAC-maturation_init`), `resources/ChEA_2022.txt`.
+
+**Not covered here:** the HOMER motif analysis and the genome-browser tracks (Fig. 3C, 3E) are not part of this repository. The LOLA enrichment of the DARs (Fig. 3B and Extended Data Fig. 2A) is in notebook `Figure_3B-ED2A_lola-region-overlaps`, which uses the tables of DAR regions and of the background universe written below (`results/Fig3_DAR_genomic-regions.tsv`, `results/Fig3_universe_atac.tsv`) as input.
+
+# Configuration set-up
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(msigdbr)
+library(clusterProfiler)  # only for enrichment
+library(enrichplot)       # to visualize enrichment
+library(data.table)
+library(stringr)
+library(purrr)
+library(forcats)
+library(geneName)
+library(tidyverse)
+library(gplots)
+library(ggVennDiagram)
+library(ggrepel)
+library(cowplot)
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+cfg$col.condition <- c("II_IFNs" = "#980043",    # deep magenta — bold and unique
+  "I_IFN_B" = "#02818a",    # stronger teal — better contrast than #80cdc1
+  "untreated" = "#1b7837",    # dagreen — good, keep it
+  "I_IFN_E"     = "#e66101")
+
+cfg$col.time <- c("24h" = "#ffffcc",  # light yellow
+                  "3d"  = "#a1dab4",  # light teal
+                  "5d"  = "#41b6c4",  # medium teal-blue
+                  "7d"  = "#225ea8")  # dark blue
+
+```
+
+# input
+
+## dds object
+
+### RNA-Seq
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+require_input(input, "run notebook 00_DESeq-RNA-maturation_init first")
+
+dds_rna <- readRDS(input)
+counts.keep_rna <-  counts(dds_rna, normalized = FALSE)
+
+universe_RNA <- rowData(dds_rna)[,1:2]
+write_tsv(as.data.frame(universe_RNA), file.path(RESULTS_DIR, "Fig3_universe_rna.tsv"))
+
+```
+
+### ATAC-Seq
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_ATAC-maturation_init.rds')
+require_input(input, "run notebook 00_DESeq-ATAC-maturation_init first")
+
+dds_atac <- readRDS(input)
+counts.keep_atac <-  counts(dds_atac, normalized = FALSE)
+
+universe_atac <- rowData(dds_atac) %>%
+  as.data.frame() %>%
+  rownames_to_column("peak_id") %>%
+  dplyr::select(peak_id, ENSEMBL, SYMBOL)
+
+write_tsv(as.data.frame(universe_atac), file.path(RESULTS_DIR, "Fig3_universe_atac.tsv"))
+
+```
+
+## enrichment analysis genesets
+
+```{r echo=TRUE}
+
+GO_H_gene_sets = msigdbr(species = "mouse", collection = "H")
+msigdbr_t2g_H = GO_H_gene_sets %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+C5 <- msigdbr(species = "mouse", collection = "C5", subcollection = "BP")
+msigdbr_t2g_C5 = C5 %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+CP <- msigdbr(species = "mouse", collection = "C2", subcollection = "CP")
+msigdbr_t2g_CP = CP %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+####### ChEA_2022 ##############################
+
+require_input(file.path(RESOURCES_DIR, "ChEA_2022.txt"), "see resources/README.md")
+ChEA_2022 <- read.table(file.path(RESOURCES_DIR, "ChEA_2022.txt"), sep = "\t", col.names = paste0("V",seq_len(4933)), fill = TRUE)
+ChEA_2022 <- ChEA_2022[,-2]
+rownames(ChEA_2022) <- ChEA_2022$V1
+ChEA_2022 <- ChEA_2022[,-1]
+ChEA_2022_convert <- list()
+
+for (i in 1: dim(ChEA_2022)[1]){
+ChEA_2022_convert[[rownames(ChEA_2022)[i]]] <-  data.frame(rep(rownames(ChEA_2022)[i], length(ChEA_2022[i,])),t(ChEA_2022[i,]))
+colnames(ChEA_2022_convert[[rownames(ChEA_2022)[i]]]) <- c("GeneSet", "GeneName")
+}
+ChEA_2022 <- rbindlist(ChEA_2022_convert)
+
+```
+
+# Analysis
+
+## untreated = 3 days versus 1d
+
+### DEG (RNA)
+
+```{r message=FALSE, warning=FALSE}
+
+res_rna <- list()
+moduleRegs_rna <- list()
+var <- list()
+var$group <- c( "ctr")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+var$ref <- var$condition[2]
+contrast_name_rna <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds_rna$condition <- relevel(dds_rna$condition, ref = var$ref)
+dds_rna <- nbinomWaldTest(dds_rna)
+
+res_rna[[contrast_name_rna]] <- results(dds_rna, contrast = c("condition", var$condition[1], var$ref))  
+res_rna[[contrast_name_rna]] <- lfcShrink(dds = dds_rna, res = res_rna[[contrast_name_rna]], coef = paste0("condition_",var$condition[1], "_vs_", var$ref), type="apeglm")
+
+if(identical(rownames(mcols(dds_rna)), rownames(res_rna[[contrast_name_rna]]))){
+  res_rna[[contrast_name_rna]]$gene_name <- mcols(dds_rna)$gene_name
+  res_rna[[contrast_name_rna]]$gene_id <- mcols(dds_rna)$gene_id
+  res_rna[[contrast_name_rna]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+}
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+ moduleRegs_rna[[contrast_name_rna]] <- res_rna[[contrast_name_rna]] %>%
+  as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+DT::datatable(as.data.table(moduleRegs_rna[[contrast_name_rna]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+### DAR (ATAC)
+
+```{r message=FALSE, warning=FALSE}
+
+res_atac <- list()
+moduleRegs_atac <- list()
+var <- list()
+var$group <- c( "untreated")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$time[2], "_", var$group), paste0(var$time[1], "_", var$group))
+
+var$ref <- var$condition[2]
+contrast_name_atac <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds_atac$condition <- relevel(dds_atac$condition, ref = var$ref)
+dds_atac <- nbinomWaldTest(dds_atac)
+
+res_atac[[contrast_name_atac]] <- results(dds_atac, contrast = c("condition", var$condition[1], var$ref))  
+res_atac[[contrast_name_atac]] <- lfcShrink(dds_atac, res = res_atac[[contrast_name_atac]], coef = paste0("condition_",var$condition[1], "_vs_", var$ref), type="apeglm")
+
+if(identical(rownames(mcols(dds_atac)), rownames(res_atac[[contrast_name_atac]]))){
+  res_atac[[contrast_name_atac]]$gene_name <- mcols(dds_atac)$SYMBOL
+  res_atac[[contrast_name_atac]]$gene_id <- mcols(dds_atac)$geneId
+  res_atac[[contrast_name_atac]]$distanceToTSS <- mcols(dds_atac)$distanceToTSS
+  res_atac[[contrast_name_atac]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+  
+}
+
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_THRESH`
+- |log2foldchange| > 0
+
+
+```{r message=FALSE, warning=FALSE}
+# Filter the significant DAR
+ moduleRegs_atac[[contrast_name_atac]] <- res_atac[[contrast_name_atac]] %>%
+  as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) %>% 
+  group_by(gene_name) %>%
+  arrange(abs(distanceToTSS)) %>%
+  slice(1) %>%  # always keep the first row after sorting
+  ungroup() 
+
+DT::datatable(as.data.table(moduleRegs_atac[[contrast_name_atac]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+## plot ATAC data based on chromatine accessibility AND transcriptional effect
+
+ATAC/RNA integration table with the four regulatory groups:
+
+- gp1: open_promoter
+
+- gp2: open_nonpromoter
+
+- gp3: close_promoter
+
+- gp4: close_nonpromoter
+
+
+
+```{r message=FALSE, warning=FALSE}
+
+rna_clean <- res_rna[[contrast_name_rna]] %>%
+  as_tibble(rownames = "rownames") %>%
+  select(gene_name, rna_lfc = log2FoldChange, rna_pad = padj) %>%
+  mutate(
+    rna_dir = case_when(
+      rna_lfc >= cfg$LFC_THRESH & rna_pad < cfg$P_THRESH ~ "up",
+      rna_lfc <= -cfg$LFC_THRESH & rna_pad < cfg$P_THRESH ~ "down",
+      TRUE ~ "nochange"
+    )
+  )
+
+atac_clean <- moduleRegs_atac[[contrast_name_atac]] %>%
+  mutate(
+    promoter = abs(distanceToTSS) <= 3000,
+    region = ifelse(promoter, "promoter", "nonpromoter"),
+    atac_dir = case_when(
+      log2FoldChange >= cfg$LFC_THRESH ~ "open",
+      log2FoldChange <= -cfg$LFC_THRESH ~ "close",
+      TRUE ~ "nochange"
+    )
+  ) %>%
+  filter(atac_dir != "nochange") %>%   # keep only DARs
+  rename(atac_lfc = log2FoldChange)
+
+
+atac_clean <- atac_clean %>%
+  mutate(
+    group = case_when(
+      atac_dir == "open"  & region == "promoter"     ~ "open_promoter",
+
+      atac_dir == "open"  & region == "nonpromoter"  ~ "open_distal",
+
+      atac_dir == "close" & region == "promoter"     ~ "close_promoter",
+
+      atac_dir == "close" & region == "nonpromoter"  ~ "close_distal",
+      .default =  "other"
+    ),
+    cluster = case_when(
+      group ==  "open_promoter" ~ "1",
+
+      group == "open_distal" ~ "2",
+
+      group == "close_promoter" ~ "3",
+
+      group == "close_distal" ~ "4",
+      .default =  "other"
+    )
+  )
+
+# only keep one gene-DAR per group
+merged <- atac_clean %>%
+  arrange(group, gene_name, desc(abs(atac_lfc))) %>%
+  distinct(gene_name, group, .keep_all = TRUE)
+
+group_order <- c(
+  "open_promoter",
+  "open_distal",
+  
+  "close_promoter",
+  "close_distal",
+  "other"
+)
+
+merged$group <- factor(merged$group, levels = group_order)
+
+
+```
+
+#### write input for cross-ref to enhancers datasets
+
+
+```{r message=FALSE, warning=FALSE}
+
+genomic_regions <- merged %>%
+  separate(
+    col = rownames,
+    into = c("chr", "Start", "End", "Strand"),
+    sep = "_",
+    convert = TRUE,
+    remove = FALSE
+  ) %>%
+  dplyr::select(rownames, chr, Start, End, Strand, group, cluster, gene_name)
+
+
+write_tsv(genomic_regions, file.path(RESULTS_DIR, "Fig3_DAR_genomic-regions.tsv"))
+
+DT::datatable(as.data.table(genomic_regions), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+DT::datatable(as.data.frame(table(merged$group)), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+
+```
+
+
+## ATAC heatmap
+
+
+```{r echo=TRUE, fig.height=20, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+sample_selec <- rownames(colData(dds_atac))
+
+df_col <- as.data.frame(colData(dds_atac)[sample_selec, c( "time", "group")])
+df_col <- df_col[order(df_col$time),]
+
+counts.keep <-  counts(dds_atac, normalized = FALSE)
+
+
+# samples in correct order for annotation
+sample_order <- rownames(df_col)
+
+
+
+
+```
+
+
+```{r echo=TRUE, message=FALSE, warning=FALSE, fig.height=15}
+# 1) Order by group, then ATAC LFC as fallback
+merged_ordered <- merged %>%
+  arrange(
+    group,
+    desc(atac_lfc)          # fallback: ATAC effect when RNA is NA
+  )
+
+# 2) Peak IDs in that exact order
+ordered_dar <- merged_ordered$rownames
+
+# Ensure column annotation matches columns of counts
+sample_order <- rownames(df_col)
+
+# Log2 counts + winsorization (optional)
+toplot <- log2(counts.keep[ordered_dar, sample_order, drop = FALSE] + 1)
+
+if (!is.null(cfg$percentile) && length(cfg$percentile) == 2) {
+  qs <- t(apply(toplot, 1, quantile, probs = cfg$percentile))
+  toplot <- pmin(pmax(toplot, qs[, 1]), qs[, 2])
+}
+
+# Make sure rows are in the exact desired order
+toplot <- toplot[match(ordered_dar, rownames(toplot)), , drop = FALSE]
+
+# Row annotation for the exact rows in toplot
+annot_row <- merged_ordered %>%
+  filter(rownames %in% ordered_dar) %>%
+  select(rownames, group) %>%
+  distinct() %>%
+  mutate(rownames = factor(rownames, levels = ordered_dar)) %>%
+  arrange(rownames) %>%
+  transmute(group_label = group)
+
+rownames(annot_row) <- ordered_dar
+
+# Row gaps (separators) computed on the actual heatmap row order
+grp_vec <- as.character(annot_row$group_label)
+rle_res <- rle(grp_vec)
+gaps_row <- cumsum(rle_res$lengths)
+gaps_row <- gaps_row[-length(gaps_row)]  # no gap after last group
+
+
+
+genes_to_label <- c(
+"Ets1","Elf1","Spib","Spi1","Irf8",
+"Fosl2","Fosl1","Jun",
+"Nfe2l2",
+"Smarca4","Smarcb1","Smarca1",
+"Mertk","Csf3r",
+"C1qa","C1qb",
+"Tfeb","Lamp1","Psap","Atp6v0d2","P2rx4","Pld3",
+"Mapk14","Jak1","Akt1",
+"Elk4","Bcl6",
+"Kmt2a","Hdac2","Rnf2",
+"E2f2","Ccnd1","Mki67",
+"Trem1","Spp1","Ccl7","Alox5","Eno1","Psat1",
+"Sp1",
+"Brd4",
+"Zeb2","Cited2",
+"H2-Aa","H2-Ab1","Cd74","Ctss",
+"Tlr7","Sgk1",
+"Plin2","Fabp4","Mgll","Apoc2",
+"Cd5l","Fcrls",
+"Tgfbi","Ccl3","Cks2"
+)
+
+# ----------------------------------------------------------
+# Build labels for pheatmap rows (peaks) from genes_to_label
+# ----------------------------------------------------------
+
+# Peak order used by the heatmap matrix
+peak_order <- rownames(toplot)
+
+# Safety: the merged table must include all plotted peaks
+stopifnot(all(peak_order %in% merged_ordered$rownames))
+
+# (Optional) switches for labeling behavior
+label_once_per_gene <- FALSE      # keep the first occurrence of a gene, blank repeats
+label_promoter_only <- FALSE     # set TRUE to label only promoter DARs (|dTSS| <= 3000)
+
+# 1) Peak -> gene mapping in EXACT heatmap row order
+map_peak_gene <- merged_ordered %>%
+  dplyr::filter(rownames %in% peak_order) %>%
+  # keep only columns we need; keep distanceToTSS if you want promoter-only
+  dplyr::select(peak_id = rownames, gene_name, distanceToTSS) %>%
+  # align to the heatmap row order
+  dplyr::mutate(peak_id = factor(peak_id, levels = peak_order)) %>%
+  dplyr::arrange(peak_id)
+
+# 2) Build the raw label (show gene symbol only if it is in genes_to_label)
+lab_df <- map_peak_gene %>%
+  dplyr::mutate(
+    in_list  = gene_name %in% genes_to_label,
+    is_prom  = ifelse(is.na(distanceToTSS), NA, abs(distanceToTSS) <= 3000),
+    keep_it  = dplyr::case_when(
+      !in_list                       ~ FALSE,
+      label_promoter_only & !is_prom ~ FALSE,
+      TRUE                           ~ TRUE
+    ),
+    label    = ifelse(keep_it, gene_name, "")
+  )
+
+# 3) Optional: keep only the first occurrence per gene (to avoid visual clutter)
+if (label_once_per_gene) {
+  lab_df <- lab_df %>%
+    dplyr::group_by(gene_name) %>%
+    dplyr::mutate(label = ifelse(label != "" & dplyr::row_number() == 1, label, "")) %>%
+    dplyr::ungroup()
+}
+
+# 4) Final labels vector in the SAME order as 'toplot' rows
+labels_row <- lab_df$label
+stopifnot(length(labels_row) == nrow(toplot))  # sanity check
+
+
+pheatmap::pheatmap(
+   toplot,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  show_rownames = TRUE,            # must be TRUE to draw labels_row
+  labels_row   = labels_row,       # <-- only your chosen genes show
+  show_colnames = FALSE,
+  scale = "row",
+  annotation_col = df_col,
+  color = cfg$HEATMAP_COLORS_BlueOrange,
+  border_color = NA,
+  fontsize_row = 6,                # tweak as needed
+  cellheight = 0.4,               # increase if labels are clipped
+  fontsize = 6,
+  main = paste0("Chromatin accessibility (n = ", nrow(toplot), ")"),
+  silent = TRUE
+)
+
+hp <- pheatmap::pheatmap(
+   toplot,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  show_rownames = TRUE,            # must be TRUE to draw labels_row
+  labels_row   = labels_row,       # <-- only your chosen genes show
+  show_colnames = FALSE,
+  scale = "row",
+  color = cfg$HEATMAP_COLORS_BlueOrange,
+  border_color = NA,
+  fontsize_row = 6,                # tweak as needed
+  cellheight = 0.4,               # increase if labels are clipped
+  fontsize = 6,
+  silent = TRUE
+)
+
+
+
+
+```
+
+
+## distance to TSS
+
+```{r message=FALSE, warning=FALSE, fig.width=3, fig.height=10}
+# Make a tidy df in heatmap row order
+dist_df <- merged_ordered %>%
+  filter(rownames %in% ordered_dar) %>%
+  select(rownames,group, distanceToTSS) %>%
+  distinct() %>%
+  mutate(
+    peak_id = factor(rownames, levels = rev(ordered_dar))
+  )
+
+# Signed log10 transform
+signed_log10 <- function(x) sign(x) * log10(1 + abs(x))
+dist_df <- dist_df %>%
+  mutate(dist_log10 = signed_log10(distanceToTSS))
+
+# Position of ±3000 after transform
+lim3000 <- log10(3001)
+
+p_dist <- ggplot(dist_df, aes(x = dist_log10, y = peak_id)) +
+  geom_point(size = 0.6, alpha = 0.6) +
+  geom_vline(xintercept = c(-lim3000, 0, lim3000),
+             linetype = c("dashed", "solid", "dashed"),
+             color = c("orange", "orange", "orange"), linewidth = 0.5) +
+  theme_minimal() +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.title.y = element_blank(),
+    plot.margin = margin(5, 5, 5, 5)
+  ) +
+  labs(x = "signed log10 distance to TSS")
+
+
+p_dist
+```
+
+## Sanity check
+
+```{r message=FALSE, warning=FALSE}
+stopifnot(nrow(toplot) == length(ordered_dar))
+stopifnot(nrow(toplot) == nrow(annot_row))
+stopifnot(identical(rownames(toplot), rownames(annot_row)))
+
+# Alignment of panels
+stopifnot(all(rev(levels(dist_df$peak_id)) == rownames(toplot)))
+
+
+
+```
+
+## final figure
+
+```{r Figure_3A, message=FALSE, warning=FALSE, fig.height=12.4 ,fig.width=5}
+
+final_plot <- cowplot::plot_grid(
+  ggdraw(hp$gtable),
+  p_dist,
+  ncol = 2,
+  rel_widths = c(1, 0.5),
+  align = "h",
+  axis = "tb"
+)
+
+final_plot
+
+```
+
+### Enrichment analysis for each group in a loop
+
+
+```{r message=FALSE, warning=FALSE}
+
+groups <- unique(merged_ordered$group)
+
+# background (convert once)
+background <- unique(mcols(dds_atac)$SYMBOL)
+background_h <- mousegnameConverter(
+  data.frame(MGI.symbol = background),
+  colname = "MGI.symbol"
+)
+
+all_results <- list()
+
+for (g in groups) {
+  
+  signature <- unique(merged_ordered$gene_name[merged_ordered$group == g])
+  signature_h <- mousegnameConverter(
+    data.frame(MGI.symbol = signature),
+    colname = "MGI.symbol"
+  )
+  
+  ego <- enricher(
+    gene = signature_h$MGI.symbol,
+    universe = background_h$MGI.symbol,
+    TERM2GENE = ChEA_2022,
+    minGSSize = 10,
+    maxGSSize = 5000,
+    pvalueCutoff = 1,     # keep ALL terms
+    qvalueCutoff = 1
+  )
+  
+  df <- as.data.frame(ego)
+  df$group <- g
+  
+  all_results[[g]] <- df
+}
+
+# combine everything
+enrichment_all <- bind_rows(all_results)
+
+
+```
+
+#### plot top enriched terms
+
+
+```{r Extended_Data_Fig_2B, message=FALSE, warning=FALSE, fig.height=12, fig.width=8}
+
+plot_df <- enrichment_all %>%
+  group_by(group) %>%
+  arrange(p.adjust, .by_group = TRUE) %>%
+  slice_head(n = 15) %>%
+  ungroup()
+plot_df <- plot_df %>%
+  mutate(sig_cat = case_when(
+    p.adjust < 0.001 ~ "***",
+    p.adjust < 0.01  ~ "**",
+    p.adjust < 0.05  ~ "*",
+    TRUE             ~ "ns"
+  ))
+
+plot_df$sig_cat <- factor(plot_df$sig_cat, levels = c("ns", "*", "**", "***"))
+
+
+plot_df <- plot_df %>%
+  group_by(group) %>%
+  mutate(Description = fct_reorder(Description, FoldEnrichment)) %>%
+  ungroup()
+
+plot_df$group <- factor(
+  plot_df$group,
+  levels = c("open_promoter", "open_distal", "close_promoter", "close_distal")
+)
+
+ggplot(plot_df, aes(x = log2(FoldEnrichment), y = Description, fill = sig_cat)) +
+  geom_col() +
+  facet_wrap(~ group, scales = "free_y", ncol = 1) +
+  scale_fill_manual(
+    values = c(
+      "ns"  = "grey80",
+      "*"   = "#a6cee3",
+      "**"  = "#1f78b4",
+      "***" = "#08306b"
+    )
+  ) +
+  theme_bw() +
+  labs(
+    x = "log2(Fold Enrichment)",
+    y = "Term",
+    fill = "Significance"
+  ) +
+  theme(
+    strip.text = element_text(size = 10),
+    axis.text.y = element_text(size = 7)
+  )
+
+
+```
+
+```{r Extended_Data_Fig_2B_dotplot, message=FALSE, warning=FALSE, fig.height=12, fig.width=8}
+top_terms <- enrichment_all %>%
+  group_by(group) %>%
+  arrange(p.adjust, .by_group = TRUE) %>%
+  slice_head(n = 15) %>%
+  ungroup() %>%
+  pull(Description) %>%
+  unique()
+
+plot_df <- enrichment_all %>%
+  filter(Description %in% top_terms)
+
+ggplot(plot_df, aes(x = group, y = Description)) +
+  geom_point(aes(size = Count, color = -log10(p.adjust))) +
+  scale_color_viridis_c() +
+  theme_bw() +
+  labs(
+    x = "Group",
+    y = "Term",
+    color = "-log10(adj p-value)",
+    size = "Gene count"
+  ) +
+  theme(axis.text.y = element_text(size = 8))
+
+
+plot_df$significant <- plot_df$p.adjust < 0.05
+
+ggplot(plot_df, aes(x = group, y = Description)) +
+  geom_point(
+    aes(
+      size = Count,
+      fill = -log10(p.adjust),
+      color = significant
+    ),
+    shape = 21,
+    stroke = 0.5
+  ) +
+  scale_fill_viridis_c(name = "-log10(adj p-value)") +
+  scale_color_manual(
+    values = c("TRUE" = "red", "FALSE" = NA),
+    guide = "none"
+  ) +
+  theme_bw() +
+  labs(
+    x = "Group",
+    y = "Term",
+    size = "Gene count"
+  ) +
+  theme(
+    axis.text.y = element_text(size = 8),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+  )
+
+```
+
+
+## RNA versus ATAC log2 fold changes
+
+
+
+```{r Figure_3D, message=FALSE, warning=FALSE, fig.height=8, fig.width=8}
+
+LFR <- data.frame(res_rna[[contrast_name_rna]]$gene_name, 
+                 res_rna[[contrast_name_rna]]$log2FoldChange)
+colnames(LFR) <- c("SYMBOL", "log2FoldChange")
+
+LFA <- data.frame(res_atac[[contrast_name_atac]])  %>% 
+  group_by(gene_name) %>%
+  mutate(sig = abs(log2FoldChange) > 0.58 & padj < 0.05) %>%
+  arrange(desc(sig), abs(distanceToTSS)) %>%
+  slice(1) %>%  # always keep the first row after sorting
+  ungroup() %>%
+  select(gene_name, log2FoldChange)
+
+
+
+
+colnames(LFA) <- c("SYMBOL", "log2FoldChange")
+#LFA$log2FoldChange <- as.numeric(LFA$log2FoldChange)
+
+LFC <- full_join(LFR, LFA, by = "SYMBOL")
+LFC <- na.omit(LFC)
+
+
+
+highlight_genes <- 
+c(
+"Irf8",
+"Mertk","Csf3r",
+"C1qa","C1qb",
+"Tfeb","Lamp1","Psap","Atp6v0d2","P2rx4","Pld3",
+"Mapk14","Jak1","Akt1",
+"Elk4","Bcl6",
+"Kmt2a","Hdac2","Rnf2","Smarca1",
+"E2f2","Ccnd1","Mki67",
+"Trem1","Spp1","Ccl7","Alox5","Eno1","Psat1"
+)
+
+
+
+
+df <- LFC %>%
+  mutate(category = case_when(
+    log2FoldChange.x > 0.58 & log2FoldChange.y > 0.58 ~ "open_up",
+    log2FoldChange.x < -0.58 & log2FoldChange.y < -0.58 ~ "closed_down",
+    log2FoldChange.y > 0.58 & log2FoldChange.x <= 0.58 ~ "open_not_up",
+    .default =  "other"
+  ))
+
+table(df$category)
+
+p <- ggplot(df, aes(x = log2FoldChange.x, y = log2FoldChange.y)) +
+  # background
+  geom_point(color = "grey50", size = 0.7, alpha = 0.4) +
+
+  # highlighted layers
+  geom_point(data = df %>% filter(category == "open_up"),
+             color = "#fec44f", size = 1.3) +
+
+  geom_point(data = df %>% filter(category == "closed_down"),
+             color = "#5ab4ac", size = 1.3) +
+
+  geom_point(data = df %>% filter(category == "open_not_up"),
+             color = "pink", size = 1.3) +
+
+  # thresholds
+  geom_vline(xintercept = c(-0.58, 0.58), linetype = "dashed", color = "grey50") +
+  geom_hline(yintercept = c(-0.58, 0.58), linetype = "dashed", color = "grey50") +
+
+
+  xlab("log2FoldChange RNA") +
+  ylab("log2FoldChange ATAC") +
+  labs(color = "Legend") +
+  theme_bw() +
+  theme(text = element_text(size = 20)) +
+
+  geom_text_repel(
+    data = subset(LFC, SYMBOL %in% highlight_genes),
+    aes(label = SYMBOL),
+    size = 6,
+    max.overlaps = Inf, 
+    
+  )
+  p
+
+```
+
+```{r message=FALSE, warning=FALSE}
+
+
+DT::datatable(p$data, extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+
+
+```
+
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```
+

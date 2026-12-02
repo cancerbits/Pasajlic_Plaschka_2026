@@ -1,0 +1,1021 @@
+---
+title: "Extended Data Fig. 4b-c - maturation and LPS response clusters in vivo (Mould et al., GSE94749)"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document:
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+In this report, we score our BMDM **maturation signatures** (UP / DOWN, Figure 1) and the six **LPS response clusters** (`LPS_i` to `LPS_vi`, Figure 5) in a publicly available *in vivo* dataset of macrophages responding to LPS:
+
+- [Mould et al., _Am J Respir Cell Mol Biol_ (2017)](https://pubmed.ncbi.nlm.nih.gov/28421818/), "Cell Origin Dictates Programming of Resident versus Recruited Macrophages during Acute Lung Injury".
+- GEO: [GSE94749](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE94749), BioProject PRJNA373917.
+
+The dataset is **bulk RNA-Seq**, so we use **ssGSEA** (`GSVA::ssgseaParam`), as in Figure 1G-H.
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(GEOquery)
+library(DESeq2)
+library(GSVA)
+library(edgeR)
+library(pheatmap)
+library(ggplot2)
+library(data.table)
+library(readxl)
+library(stringr)
+library(tidyverse)
+
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+
+# random seed: ssGSEA itself is deterministic, the seed is set for full reproducibility
+cfg$SEED <- 12345
+set.seed(cfg$SEED)
+
+cfg$GSE <- "GSE94749"
+
+# where the public data is downloaded (see resources/README.md)
+cfg$DATA_DIR <- file.path(RESOURCES_DIR, cfg$GSE)
+dir.create(cfg$DATA_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# where the signatures and scores are saved
+cfg$OUT_DIR <- file.path(RESULTS_DIR, "reanalysis")
+dir.create(cfg$OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# same thresholds as in Figure 1C and Figure 5
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5)
+
+# gene-level heatmaps, as in Figure 5
+cfg$HEATMAPS_DIST_METH <- "euclidean"
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+cfg$percentile <- c(0.1, 0.9)
+
+# colours and heatmap palette as in the Figure notebooks (Figure 1, 3, 4 and 5)
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+cfg$col.logFC <- colorRampPalette(c("#ffffe5", "#fec44f", "#993404"))(100)
+
+# resident AMs (fully mature) take the "7d" colour of Figure 1 (cfg$col.time),
+# recruited AMs (recently differentiated) take the "3d" colour of Figure 1
+cfg$col.population <- c("resident" = "#225ea8",
+                        "recruited" = "#a1dab4")
+
+```
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions (identical to the one used in the Figure notebooks).
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+### Filtering of DEG
+
+```{r message=FALSE, warning=FALSE}
+filter_DE <- function(res_DE){
+  res_DE %>%
+    as.data.frame() %>%
+    filter(is.finite(padj),
+           padj < cfg$P_THRESH,
+           abs(log2FoldChange) > cfg$LFC_THRESH)
+}
+```
+
+### Reading a supplementary expression table
+
+GEO supplementary tables come in different formats. The function `read_expr_table` reads a `.txt`/`.tsv`/`.csv` (optionally gzipped) or `.xls(x)` table and returns a list with:
+
+- `ids`: a data.frame with the non-numeric (gene identifier) columns
+- `mat`: a numeric matrix of the numeric (sample) columns
+
+```{r message=FALSE, warning=FALSE}
+read_expr_table <- function(file){
+  if(grepl("\\.xlsx?$", file, ignore.case = TRUE)){
+    tab <- as.data.frame(readxl::read_excel(file))
+  } else {
+    tab <- as.data.frame(data.table::fread(file))
+  }
+  is_num <- vapply(tab, is.numeric, logical(1))
+  list(ids = tab[, !is_num, drop = FALSE],
+       mat = as.matrix(tab[, is_num, drop = FALSE]))
+}
+```
+
+# Input
+
+## Download of GSE94749
+
+We download (i) the series matrix, which holds the sample annotation, and (ii) the supplementary files, which hold the processed expression values. Files are only downloaded once and are stored in `r cfg$DATA_DIR`.
+
+```{r message=FALSE, warning=FALSE}
+
+gse <- GEOquery::getGEO(cfg$GSE, GSEMatrix = TRUE, destdir = cfg$DATA_DIR)
+meta <- Biobase::pData(gse[[1]])
+
+supp_dir <- file.path(cfg$DATA_DIR, cfg$GSE)
+if(!dir.exists(supp_dir) || length(list.files(supp_dir)) == 0){
+  GEOquery::getGEOSuppFiles(cfg$GSE, baseDir = cfg$DATA_DIR, makeDirectory = TRUE)
+}
+
+supp_files <- list.files(supp_dir, full.names = TRUE)
+supp_files <- supp_files[!grepl("\\.tar$|RAW", supp_files)]
+
+data.frame(file = basename(supp_files),
+           size_MB = round(file.size(supp_files) / 1e6, 2))
+
+```
+
+## Conditions evaluated in the dataset
+
+### From the publication
+
+As described in Mould et al. (2017) (methods, and the re-analysis of the same data in [Lin et al., _G3_ (2020)](https://academic.oup.com/g3journal/article/10/2/555/6026320)):
+
+- **Species / strain**: _Mus musculus_, C57BL/6J, 10-12 weeks old.
+- **Stimulus**: 20 µg _E. coli_ O55:B5 LPS in 50 µl PBS, instilled intratracheally (acute lung injury model, from initiation to resolution).
+- **Tissue**: bronchoalveolar lavage (BAL).
+- **Cell types**: FACS-sorted alveolar macrophages (F4/80+ CD64+, neutrophils, lymphocytes and dead cells excluded):
+  - **resident** AMs: CD11c^high^ CD11b^low^ (embryonic origin, fully differentiated / "mature" tissue-resident macrophages)
+  - **recruited** AMs: CD11c^low^ CD11b^high^ (monocyte-derived, recently differentiated macrophages)
+- **Timing**: resident AMs at day 0 (no LPS), 3, 6, 9 and 12 after LPS; recruited AMs at day 3, 6, 9 and 12 only (they are absent at steady state), _i.e._ there is no day-0 recruited sample.
+- **Replicates**: n = 3 biological replicates (pooled BAL) per population and time point.
+- **Sequencing**: bulk RNA-Seq, Ion Proton (P1 chip).
+
+_Please note: the exact list of samples and time points is taken from the GEO annotation below, which is the reference._
+
+### From the GEO annotation
+
+```{r message=FALSE, warning=FALSE}
+
+meta_ch1 <- meta %>%
+  dplyr::select(geo_accession, title, source_name_ch1, dplyr::ends_with(":ch1"))
+
+DT::datatable(meta_ch1, extensions = 'Buttons',
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "GSE94749 - sample annotation")
+
+```
+
+We derive the macrophage population and the time point after LPS from the annotation (title, source and characteristics).
+
+```{r message=FALSE, warning=FALSE}
+
+annot_text <- apply(meta_ch1, 1, paste, collapse = " ")
+
+samples <- meta_ch1 %>%
+  mutate(
+    annot = annot_text,
+    population = case_when(
+      str_detect(annot, regex("recruit|Rec", ignore_case = TRUE)) ~ "recruited",
+      str_detect(annot, regex("resident|Res", ignore_case = TRUE)) ~ "resident",
+      TRUE ~ NA_character_),
+    day = as.numeric(str_match(annot, regex("\\b(?:day|d)[ _-]?(\\d+)\\b", ignore_case = TRUE))[, 2]),
+    day = ifelse(is.na(day) & str_detect(annot, regex("naive|untreated|control|PBS", ignore_case = TRUE)), 0, day),
+    condition = paste0(population, "_d", day)
+  ) %>%
+  dplyr::select(-annot)
+
+# GSE94749 titles have a fixed structure, "<Res|Rec> D<day>_<replicate>" (e.g. "Res D3_2"): used in priority when available
+ttl <- str_match(samples$title, "^(Res|Rec) D(\\d+)_(\\d+)$")
+ok <- !is.na(ttl[, 1])
+samples$population[ok] <- ifelse(ttl[ok, 2] == "Res", "resident", "recruited")
+samples$day[ok] <- as.numeric(ttl[ok, 3])
+samples$condition <- paste0(samples$population, "_d", samples$day)
+
+# check that every sample got an annotation, otherwise adapt the regex above
+stopifnot(!any(is.na(samples$population)), !any(is.na(samples$day)))
+
+samples$condition <- factor(samples$condition,
+                            levels = unique(samples$condition[order(samples$population != "resident", samples$day)]))
+
+samples %>%
+  dplyr::count(population, day, condition, name = "n_replicates") %>%
+  arrange(population, day)
+
+```
+
+## Expression data
+
+We read the supplementary expression table(s). If GEO only provides one file per sample, the per-sample files are downloaded and merged.
+
+```{r message=FALSE, warning=FALSE}
+
+expr_files <- supp_files[grepl("\\.(txt|tsv|csv|xlsx?)(\\.gz)?$", supp_files, ignore.case = TRUE)]
+
+if(length(expr_files) > 0){
+  # series-level table: take the largest one
+  expr_file <- expr_files[which.max(file.size(expr_files))]
+  message("Reading ", basename(expr_file))
+  expr <- read_expr_table(expr_file)
+  ids <- expr$ids
+  expr_mat <- expr$mat
+} else {
+  # sample-level tables
+  per_sample <- lapply(samples$geo_accession, function(gsm){
+    gsm_dir <- file.path(cfg$DATA_DIR, gsm)
+    if(!dir.exists(gsm_dir)) GEOquery::getGEOSuppFiles(gsm, baseDir = cfg$DATA_DIR, makeDirectory = TRUE)
+    f <- list.files(gsm_dir, full.names = TRUE)[1]
+    tab <- read_expr_table(f)
+    stopifnot(ncol(tab$mat) >= 1)
+    out <- data.frame(id = tab$ids[[1]], value = tab$mat[, 1])
+    colnames(out)[2] <- gsm
+    out
+  })
+  merged <- Reduce(function(a, b) dplyr::inner_join(a, b, by = "id"), per_sample)
+  ids <- merged[, "id", drop = FALSE]
+  expr_mat <- as.matrix(merged[, -1])
+}
+
+head(ids)
+dim(expr_mat)
+
+```
+
+We match the columns of the expression table to the GEO samples (by GSM accession, title or description).
+
+```{r message=FALSE, warning=FALSE}
+
+# normalized sample names, to match names written differently in the table and in GEO:
+# - "norm": lower case, without any separator (e.g. "Resident_D3_1" == "resident d3 1")
+# - "tokens": the alphanumeric tokens, without "rep"/"replicate", sorted (e.g. "D3_resident_rep1" == "resident_D3_1")
+norm_name <- function(x) gsub("[^a-z0-9]", "", tolower(x))
+token_key <- function(x){
+  tok <- strsplit(tolower(x), "[^a-z0-9]+")
+  vapply(tok, function(t){
+    t <- sub("^(replicate|rep)(?=[0-9])", "", t, perl = TRUE)
+    t <- t[!t %in% c("", "rep", "replicate")]
+    paste(sort(t), collapse = "_")
+  }, character(1))
+}
+
+# returns a named vector: GSM accession for each matched column of the expression table
+match_cols <- function(cols, meta){
+  keys <- intersect(c("geo_accession", "title", "description", "source_name_ch1"), colnames(meta))
+  for(f in list(identity, norm_name, token_key)){
+    for(key in keys){
+      ref <- f(as.character(meta[[key]]))
+      if(anyDuplicated(ref)) next
+      m <- match(f(cols), ref)
+      # every GEO sample must be found exactly once; extra columns (e.g. gene length) are ignored
+      if(sum(!is.na(m)) == nrow(meta) && !anyDuplicated(m[!is.na(m)])){
+        return(setNames(meta$geo_accession[m[!is.na(m)]], cols[!is.na(m)]))
+      }
+    }
+  }
+  return(NULL)
+}
+
+gsm_cols <- match_cols(colnames(expr_mat), meta)
+
+# GSE94749: the table columns are named "Day_<day>_<Res|Rec>_rep<n>" (e.g. "Day_12_Rec_rep3"),
+# while the GEO titles are "<Res|Rec> D<day>_<n>" (e.g. "Rec D12_3").
+# We build the same key "<population> <day> <replicate>" on both sides, and match on it.
+if(is.null(gsm_cols)){
+  cols <- colnames(expr_mat)
+
+  tab_key <- paste(
+    ifelse(str_detect(cols, regex("rec", ignore_case = TRUE)), "recruited", "resident"),
+    as.numeric(str_match(cols, regex("day[^0-9]*(\\d+)", ignore_case = TRUE))[, 2]),
+    as.numeric(str_match(cols, regex("rep[^0-9]*(\\d+)", ignore_case = TRUE))[, 2]))
+
+  ttl <- str_squish(gsub("\u00a0", " ", samples$title))   # also removes non-breaking spaces
+  meta_key <- paste(
+    ifelse(str_detect(ttl, regex("^rec", ignore_case = TRUE)), "recruited", "resident"),
+    as.numeric(str_match(ttl, regex("D[^0-9]*(\\d+)", ignore_case = TRUE))[, 2]),
+    as.numeric(str_match(ttl, "(\\d+)$")[, 2]))
+
+  m <- match(tab_key, meta_key)
+  if(all(!is.na(m)) && !anyDuplicated(m) && length(m) == nrow(samples)){
+    gsm_cols <- setNames(samples$geo_accession[m], cols)
+  } else {
+    # diagnostic: keys that could not be matched
+    print(data.frame(table_column = cols, tab_key = tab_key, matched = !is.na(m)))
+    print(data.frame(geo_accession = samples$geo_accession, title = samples$title, meta_key = meta_key))
+  }
+}
+
+if(is.null(gsm_cols)){
+  # last resort: the column names of the table are self-explanatory ("Day_<day>_<Res|Rec>_rep<n>"),
+  # so we rebuild the sample annotation from them (GSM accessions are then not used)
+  parsed <- str_match(colnames(expr_mat), regex("^Day_(\\d+)_(Res|Rec)_rep(\\d+)$", ignore_case = TRUE))
+  if(!all(!is.na(parsed[, 1]))){
+    stop("Columns of the expression table could not be matched to GEO samples: please define the mapping here.")
+  }
+  message("GEO samples could not be matched: the sample annotation is rebuilt from the column names of the expression table.")
+  samples <- data.frame(geo_accession = colnames(expr_mat),
+                        title = colnames(expr_mat),
+                        population = ifelse(tolower(parsed[, 3]) == "res", "resident", "recruited"),
+                        day = as.numeric(parsed[, 2])) %>%
+    mutate(condition = paste0(population, "_d", day))
+  samples$condition <- factor(samples$condition,
+                              levels = unique(samples$condition[order(samples$population != "resident", samples$day)]))
+  gsm_cols <- setNames(colnames(expr_mat), colnames(expr_mat))
+}
+
+# show the mapping used, to be checked
+data.frame(table_column = names(gsm_cols), geo_accession = unname(gsm_cols),
+           title = samples$title[match(gsm_cols, samples$geo_accession)])
+
+expr_mat <- expr_mat[, names(gsm_cols), drop = FALSE]
+colnames(expr_mat) <- unname(gsm_cols)
+expr_mat <- expr_mat[, samples$geo_accession]
+
+```
+
+We define the gene identifier type (gene symbol or Ensembl ID), collapse duplicated genes (highest mean expression kept) and log-transform.
+If the values are raw counts (all integers), we first normalize to CPM.
+
+_ssGSEA is a rank-based method within each sample, the transformation does not change the ranks but we log-transform for the plots._
+
+```{r message=FALSE, warning=FALSE}
+
+# gene identifier: the first identifier column containing Ensembl IDs, otherwise the first one that looks like symbols
+is_ens <- vapply(ids, function(x) mean(grepl("^ENSMUSG", x)) > 0.5, logical(1))
+cfg$ID_TYPE <- ifelse(any(is_ens), "gene_id", "gene_name")
+gene_ids <- if(any(is_ens)) sub("\\.\\d+$", "", ids[[which(is_ens)[1]]]) else ids[[1]]
+
+expr_mat[is.na(expr_mat)] <- 0
+
+is_counts <- all(abs(expr_mat - round(expr_mat)) < 1e-8)
+if(is_counts){
+  expr_mat <- edgeR::cpm(expr_mat, log = FALSE)
+}
+
+# collapse duplicated genes
+keep <- !is.na(gene_ids) & gene_ids != ""
+expr_mat <- expr_mat[keep, ]
+gene_ids <- gene_ids[keep]
+o <- order(rowMeans(expr_mat), decreasing = TRUE)
+expr_mat <- expr_mat[o, ]
+gene_ids <- gene_ids[o]
+expr_mat <- expr_mat[!duplicated(gene_ids), ]
+rownames(expr_mat) <- gene_ids[!duplicated(gene_ids)]
+
+# remove genes not expressed in any sample
+expr_mat <- expr_mat[rowSums(expr_mat > 0) > 0, ]
+
+expr_log <- log2(expr_mat + 1)
+
+```
+
+Values are `r ifelse(is_counts, "raw counts (converted to CPM)", "already normalized")`, genes are identified by `r cfg$ID_TYPE`, and `r nrow(expr_log)` genes are kept for `r ncol(expr_log)` samples.
+
+# Signatures
+
+The signatures are re-derived from our BMDM RNA-Seq data exactly as in the Figure notebooks (DESeq2, apeglm shrinkage, padj < `r cfg$P_THRESH`, |log2FC| > `r round(cfg$LFC_THRESH, 2)`).
+
+## Maturation signature (Figure 1), untreated day 3 versus 24h
+
+As in Figure 1D-H (Tabula Muris Senis, Lavin, Mass), the maturation signatures are the DEG between untreated BMDM at day 3 versus 24h (3 vs 1) only, split into two separate scores: `Maturation.UP` (log2FC > 0) and `Maturation.DOWN` (log2FC < 0).
+
+We load the `dds` object initialized in `00_DESeq-RNA-maturation_init.Rmd`.
+
+```{r message=FALSE, warning=FALSE}
+
+dds <- readRDS(file.path(RESULTS_DIR, "00_DESeq_RNA-maturation_init.rds"))
+
+dds$condition <- relevel(dds$condition, ref = "ctr_24h")
+switch <- filter_DE(run_DE(dds, contrast_vector = c("condition", "ctr_3d", "ctr_24h")))
+
+maturation_sets <- list(
+  "Maturation.UP" = unique(switch[[cfg$ID_TYPE]][switch$log2FoldChange > 0]),
+  "Maturation.DOWN" = unique(switch[[cfg$ID_TYPE]][switch$log2FoldChange < 0])
+)
+
+lengths(maturation_sets)
+
+```
+
+## LPS response clusters (Figure 5), LPS versus untreated at day 10 and day 13
+
+As in Figure 5, the six LPS clusters are defined from the DEG of LPS versus untreated BMDM at day 10 (immature) and day 13 (mature):
+
+- `LPS_i` / `LPS_ii`: UP / DOWN only at day 10
+- `LPS_iii` / `LPS_iv`: UP / DOWN at day 10 and day 13
+- `LPS_v` / `LPS_vi`: UP / DOWN only at day 13
+
+We load the `dds` object initialized in `00_DESeq-RNA-polyIC-LPS_init.Rmd` (also used in `Figure_5B-F_polyIC-LPS-response.Rmd`).
+
+```{r message=FALSE, warning=FALSE}
+
+dds <- readRDS(file.path(RESULTS_DIR, "00_DESeq_poly-LPS-init.rds"))
+
+moduleRegs <- list()
+for(t in c("d10", "d13")){
+  dds$condition <- relevel(dds$condition, ref = paste0("untreated_", t))
+  moduleRegs[[t]] <- filter_DE(run_DE(dds, contrast_vector = c("condition", paste0("LPS_", t), paste0("untreated_", t))))
+  moduleRegs[[t]]$time <- t
+}
+
+combined_LPS <- dplyr::bind_rows(moduleRegs) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(sort(unique(time)), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  ) %>%
+  mutate(cluster = case_when(
+    timepoint == "d10" & log2FoldChange > 0 ~ "LPS_i",
+    timepoint == "d10" & log2FoldChange < 0 ~ "LPS_ii",
+    timepoint == "d10, d13" & log2FoldChange > 0 ~ "LPS_iii",
+    timepoint == "d10, d13" & log2FoldChange < 0 ~ "LPS_iv",
+    timepoint == "d13" & log2FoldChange > 0 ~ "LPS_v",
+    timepoint == "d13" & log2FoldChange < 0 ~ "LPS_vi"
+  ))
+
+LPS_sets <- split(combined_LPS[[cfg$ID_TYPE]], combined_LPS$cluster)
+LPS_sets <- lapply(LPS_sets, unique)
+LPS_sets <- LPS_sets[paste0("LPS_", c("i", "ii", "iii", "iv", "v", "vi"))]
+
+lengths(LPS_sets)
+
+```
+
+## All gene sets
+
+```{r message=FALSE, warning=FALSE}
+
+gene_sets <- c(maturation_sets, LPS_sets)
+
+overlap <- data.frame(
+  gene_set = names(gene_sets),
+  n_genes = lengths(gene_sets),
+  n_in_dataset = vapply(gene_sets, function(g) sum(g %in% rownames(expr_log)), numeric(1))
+) %>% mutate(pct_in_dataset = round(100 * n_in_dataset / n_genes, 1))
+
+overlap
+
+saveRDS(gene_sets, file.path(cfg$OUT_DIR, paste0("gene_sets_", cfg$ID_TYPE, ".rds")))
+
+```
+
+# Analysis
+
+## ssGSEA scores
+
+```{r message=FALSE, warning=FALSE}
+
+set.seed(cfg$SEED)
+param <- ssgseaParam(exprData = expr_log, geneSets = gene_sets)
+gsva_result <- gsva(param, verbose = FALSE)
+
+scores <- gsva_result %>%
+  as.data.frame() %>%
+  rownames_to_column("gene_set") %>%
+  pivot_longer(cols = -gene_set, names_to = "geo_accession", values_to = "score") %>%
+  left_join(samples %>% dplyr::select(geo_accession, title, population, day, condition), by = "geo_accession") %>%
+  mutate(gene_set = factor(gene_set, levels = names(gene_sets)))
+
+write_csv(scores, file.path(cfg$OUT_DIR, paste0(cfg$GSE, "_Mould_ssGSEA_per-sample.csv")))
+
+DT::datatable(as.data.table(scores), extensions = 'Buttons',
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "ssGSEA score per sample")
+
+```
+
+## Mean score per condition (table only)
+
+The plots below show individual samples; the mean per condition is only given here as a table.
+
+```{r message=FALSE, warning=FALSE}
+
+scores_mean <- scores %>%
+  group_by(gene_set, population, day, condition) %>%
+  summarise(mean_score = mean(score, na.rm = TRUE),
+            sd_score = sd(score, na.rm = TRUE),
+            n = n(), .groups = "drop")
+
+write_csv(scores_mean, file.path(cfg$OUT_DIR, paste0(cfg$GSE, "_Mould_ssGSEA_per-condition.csv")))
+
+DT::datatable(as.data.table(scores_mean %>% mutate(across(c(mean_score, sd_score), ~ round(.x, 3)))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "mean ssGSEA score per condition")
+
+```
+
+## Plot set-up
+
+All plots are made separately for the maturation signatures (Figure 1) and the LPS response clusters (Figure 5), and show individual samples (no mean).
+
+```{r message=FALSE, warning=FALSE}
+
+cfg$sets <- list("Maturation" = names(maturation_sets),
+                 "LPS" = names(LPS_sets))
+
+# colours of the LPS clusters: UP clusters in orange, DOWN clusters in blue-green (same palette as the heatmaps)
+cfg$col.LPS_cluster <- c("LPS_i" = "#fed976", "LPS_iii" = "#feb24c", "LPS_v" = "#fd8d3c",
+                         "LPS_ii" = "#c7eae5", "LPS_iv" = "#80cdc1", "LPS_vi" = "#01665e")
+
+# samples ordered by population (resident first), day and replicate
+samples_ordered <- samples %>%
+  as.data.frame() %>%
+  arrange(population != "resident", day, title)
+rownames(samples_ordered) <- samples_ordered$geo_accession
+
+df_sample <- samples_ordered[, c("population", "day")]
+df_sample$day <- factor(df_sample$day)
+
+cfg$col.day <- setNames(cfg$col.logFC[round(seq(1, 100, length.out = nlevels(df_sample$day)))],
+                        levels(df_sample$day))
+
+# gaps between conditions in the per-sample heatmaps
+gaps_conditions <- which(head(samples_ordered$condition, -1) != tail(samples_ordered$condition, -1))
+
+scores <- scores %>%
+  mutate(sample = factor(title, levels = samples_ordered$title))
+
+```
+
+## Heatmap, raw ssGSEA scores per sample
+
+Same layout as the ssGSEA heatmaps of Figure 1G-H, one row per sample.
+
+```{r Mould_heatmap, echo=TRUE, fig.width=12, fig.height=22}
+
+for(set_type in names(cfg$sets)){
+  p <- ggplot(scores %>%
+                filter(gene_set %in% cfg$sets[[set_type]]) %>%
+                mutate(score = round(score, digits = 1)),
+              aes(x = gene_set, y = sample, fill = score)) +
+    geom_tile(stat = "identity", height = 1) +
+    geom_text(aes(label = score), size = 8) +
+    scale_fill_viridis_c() +
+    scale_y_discrete(limits = rev) +
+    facet_grid(condition ~ ., scales = "free_y", space = "free_y", switch = "y") +
+    theme_bw() +
+    theme(
+      text = element_text(size = 30),
+      axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+      strip.placement = "outside",
+      strip.background = element_blank(),
+      strip.text.y.left = element_text(angle = 0)
+    ) +
+    labs(x = "", y = "", title = set_type) +
+    guides(fill = guide_colourbar(title = "ssGSEA score"))
+  print(p)
+}
+
+```
+
+## Heatmap, z-score per gene set, per sample
+
+ssGSEA scores are not comparable between gene sets of different size, so we scale each gene set across samples.
+
+```{r Mould_heatmap_scaled, echo=TRUE, fig.width=8, fig.height=10}
+
+for(set_type in names(cfg$sets)){
+  toplot <- gsva_result[cfg$sets[[set_type]], samples_ordered$geo_accession, drop = FALSE]
+  toplot <- t(toplot)
+  rownames(toplot) <- samples_ordered$title
+
+  df_row <- df_sample
+  rownames(df_row) <- samples_ordered$title
+
+  pheatmap::pheatmap(toplot,
+    scale = "column",
+    cluster_rows = FALSE,
+    cluster_cols = FALSE,
+    gaps_row = gaps_conditions,
+    annotation_row = df_row,
+    annotation_colors = list(population = cfg$col.population, day = cfg$col.day),
+    color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+    display_numbers = FALSE,
+    border_color = NA,
+    fontsize = 14,
+    main = paste0("GSE94749 (Mould et al. 2017) - ", set_type, "\nssGSEA, z-score per gene set"))
+}
+
+```
+
+## Per-sample scores per time point
+
+Boxplots per day after LPS and population; each dot is one sample.
+
+```{r Mould_boxplot, echo=TRUE, fig.width=14, fig.height=7}
+
+for(set_type in names(cfg$sets)){
+  p <- ggplot(scores %>% filter(gene_set %in% cfg$sets[[set_type]]),
+              aes(x = factor(day), y = score, fill = population)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(size = 2,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = cfg$SEED)) +
+    facet_wrap(~ gene_set, scales = "free_y", ncol = ifelse(set_type == "LPS", 3, 2)) +
+    scale_fill_manual(values = cfg$col.population) +
+    theme_minimal(base_size = 16) +
+    labs(x = "day after LPS", y = "ssGSEA score", title = set_type)
+  print(p)
+}
+
+```
+
+## Heatmap of the genes of the LPS response clusters
+
+Expression (log2 CPM + 1) of the genes composing `LPS_i` to `LPS_vi`, one block per cluster and one column per sample.
+As in Figure 5, values are thresholded at the `r cfg$percentile[1] * 100`th and `r cfg$percentile[2] * 100`th percentile per gene and scaled per row.
+Within each block, genes are ordered by hierarchical clustering (`r cfg$HEATMAPS_CLUST_METH`, `r cfg$HEATMAPS_DIST_METH` distance).
+
+```{r Mould_heatmap_LPS_genes, echo=TRUE, fig.width=12, fig.height=25, message=FALSE, warning=FALSE}
+
+# genes of each cluster found in the dataset
+gene_blocks <- lapply(LPS_sets, function(g) intersect(g, rownames(expr_log)))
+
+toplot <- expr_log[unique(unlist(gene_blocks)), samples_ordered$geo_accession]
+
+# --- Percentile thresholding (as in Figure 5) ---
+q <- apply(toplot, 1, function(x) quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2])))
+toplot <- pmin(pmax(toplot, q[1, ]), q[2, ])
+
+# keep genes that still vary across samples (needed to scale per row)
+variable <- rownames(toplot)[apply(toplot, 1, sd) > 0]
+gene_blocks <- lapply(gene_blocks, function(g) intersect(g, variable))
+toplot <- toplot[unlist(gene_blocks), ]
+
+# --- order genes within each block ---
+row_scaled <- t(scale(t(toplot)))
+genes_in_order <- unlist(lapply(gene_blocks, function(g){
+  if(length(g) < 3) return(g)
+  hc <- hclust(dist(row_scaled[g, ], method = cfg$HEATMAPS_DIST_METH), method = cfg$HEATMAPS_CLUST_METH)
+  g[hc$order]
+}), use.names = FALSE)
+toplot <- toplot[genes_in_order, ]
+colnames(toplot) <- samples_ordered$title
+
+df_row <- data.frame(cluster = factor(rep(names(gene_blocks), lengths(gene_blocks)), levels = names(gene_blocks)),
+                     row.names = unlist(gene_blocks))[genes_in_order, , drop = FALSE]
+
+df_col <- df_sample
+rownames(df_col) <- samples_ordered$title
+
+pheatmap::pheatmap(toplot,
+  scale = "row",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  gaps_row = cumsum(lengths(gene_blocks))[-length(gene_blocks)],
+  gaps_col = gaps_conditions,
+  annotation_row = df_row,
+  annotation_col = df_col,
+  annotation_colors = list(cluster = cfg$col.LPS_cluster,
+                           population = cfg$col.population,
+                           day = cfg$col.day),
+  show_rownames = FALSE,
+  show_colnames = TRUE,
+  cellwidth = 20,
+  cellheight = 0.2,
+  treeheight_row = 0,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 18,
+  border_color = NA,
+  main = paste0("GSE94749 - LPS response clusters", "\n( n = ", nrow(toplot), " )"))
+
+```
+
+## Resident versus recruited at the same time point
+
+For each time point where both populations are present, we compare the scores between resident and recruited AMs (Welch t-test, n = 3 per group, indicative only).
+
+```{r message=FALSE, warning=FALSE}
+
+shared_days <- samples %>%
+  dplyr::count(day, population) %>%
+  dplyr::count(day) %>%
+  filter(n == 2) %>%
+  pull(day)
+
+stats <- scores %>%
+  filter(day %in% shared_days) %>%
+  group_by(gene_set, day) %>%
+  summarise(
+    mean_resident = mean(score[population == "resident"]),
+    mean_recruited = mean(score[population == "recruited"]),
+    p_value = tryCatch(t.test(score[population == "resident"], score[population == "recruited"])$p.value,
+                       error = function(e) NA_real_),
+    .groups = "drop"
+  ) %>%
+  mutate(diff_resident_minus_recruited = mean_resident - mean_recruited,
+         padj = p.adjust(p_value, method = "BH"))
+
+DT::datatable(as.data.table(stats %>% mutate(across(where(is.numeric), ~ signif(.x, 3)))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "resident versus recruited AMs, per time point")
+
+```
+
+# Figure panels
+
+Same panels as in `Figure_5G-ED4_in-vivo-LPS_combined.Rmd` (Figure S3E-G and Figure S3I), for this dataset only: ssGSEA score per mouse (boxplots), heatmap of the ssGSEA scores (z-score per cluster), and delta to the untreated resident AM.
+
+Untreated (day 0) resident AM are the only untreated group (recruited macrophages are absent from the healthy lung), so they are the common reference for both populations: delta = score of each mouse minus the mean score of the untreated resident AM.
+Each group (population x day after LPS) is compared to the untreated resident AM with a Welch t-test, BH-adjusted across all signatures and groups.
+_For recruited macrophages, the delta combines the LPS response and the difference in cell identity with resident AM._
+
+```{r message=FALSE, warning=FALSE}
+
+set.seed(cfg$SEED)
+
+fig <- list()
+fig$label <- "Mould et al. 2017 (GSE94749)"
+fig$sets <- list("Maturation" = c("Maturation.UP", "Maturation.DOWN"),
+                 "LPS" = c("LPS_i", "LPS_ii", "LPS_iii", "LPS_iv", "LPS_v", "LPS_vi"))
+fig$cluster_desc <- c("LPS_i"   = "i\nimmature-specific, up",
+                      "LPS_ii"  = "ii\nimmature-specific, down",
+                      "LPS_iii" = "iii\nshared, up",
+                      "LPS_iv"  = "iv\nshared, down",
+                      "LPS_v"   = "v\nmature-specific, up",
+                      "LPS_vi"  = "vi\nmature-specific, down")
+# mature resident AM = "7d" dark blue, recruited (maturing) macrophages = "5d" teal of cfg$col.time (Figure 1)
+fig$col.population <- c("resident" = "#225ea8", "recruited" = "#41b6c4")
+fig$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+fig$col.logFC <- colorRampPalette(c("#ffffe5", "#fec44f", "#993404"))(100)
+
+# harmonised table: signature, geo_accession, title, population (resident / recruited), day, score
+fig_scores <- scores %>%
+  transmute(signature = gene_set, geo_accession, title,
+            population = as.character(population),
+            day, score) %>%
+  mutate(signature  = factor(as.character(signature), levels = unlist(fig$sets)),
+         population = factor(population, levels = names(fig$col.population)),
+         day = as.numeric(as.character(day)))
+stopifnot(!anyNA(fig_scores$signature), !anyNA(fig_scores$population), !anyNA(fig_scores$day))
+
+fig$days <- as.character(sort(unique(fig_scores$day)))
+
+fig_welch_p <- function(x, y) tryCatch(t.test(x, y)$p.value, error = function(e) NA_real_)
+fig_star <- function(p) case_when(is.na(p) ~ "", p < 0.001 ~ "***", p < 0.01 ~ "**", p < 0.05 ~ "*", TRUE ~ "")
+
+fig_add_cluster <- function(df){
+  df %>% mutate(cluster = factor(ifelse(signature %in% names(fig$cluster_desc),
+                                        fig$cluster_desc[as.character(signature)],
+                                        gsub("\\.", "-", as.character(signature))),
+                                 levels = c(fig$cluster_desc, "Maturation-UP", "Maturation-DOWN")))
+}
+
+# delta to the untreated resident AM and test versus untreated resident AM
+fig_baseline <- fig_scores %>%
+  filter(population == "resident", day == 0) %>%
+  group_by(signature) %>%
+  summarise(baseline = mean(score), .groups = "drop")
+
+fig_delta <- fig_scores %>%
+  left_join(fig_baseline, by = "signature") %>%
+  mutate(delta = score - baseline)
+
+fig_stats <- fig_delta %>%
+  group_by(signature) %>%
+  group_modify(function(d, k){
+    ref <- d$score[d$population == "resident" & d$day == 0]
+    d %>%
+      filter(!(population == "resident" & day == 0)) %>%
+      group_by(population, day) %>%
+      summarise(n = n(), mean_delta = mean(delta), p_value = fig_welch_p(score, ref), .groups = "drop")
+  }) %>%
+  ungroup() %>%
+  mutate(padj = p.adjust(p_value, method = "BH"),
+         label = fig_star(padj))
+
+DT::datatable(as.data.table(fig_stats) %>% mutate(across(where(is.numeric), ~ signif(.x, 3))),
+              extensions = 'Buttons',
+              options = list( dom = 'Bfrtip', buttons = c('csv', 'excel')),
+              caption = "Delta to untreated resident AM (Welch t-test versus untreated resident AM, BH)")
+
+fig_plot_box <- function(sigs){
+  fig_scores %>%
+    filter(signature %in% sigs) %>%
+    fig_add_cluster() %>%
+    mutate(day_f = factor(day, levels = fig$days)) %>%
+    ggplot(aes(x = day_f, y = score, fill = population)) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(aes(colour = population), size = 3,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = 42),
+               show.legend = FALSE) +
+    facet_wrap(~ cluster, nrow = 1, scales = "free_y") +
+    scale_fill_manual(values = fig$col.population, drop = FALSE) +
+    scale_colour_manual(values = fig$col.population, drop = FALSE) +
+    labs(x = "day after intratracheal LPS", y = "ssGSEA score", fill = "", title = fig$label) +
+    theme_bw() +
+    theme(text = element_text(size = 30), strip.background = element_blank(), legend.position = "top")
+}
+
+fig_plot_heatmap <- function(sigs){
+  smp <- fig_scores %>%
+    distinct(geo_accession, title, population, day) %>%
+    arrange(population, day, title)
+  mat <- fig_scores %>%
+    filter(signature %in% sigs) %>%
+    dplyr::select(signature, geo_accession, score) %>%
+    pivot_wider(names_from = geo_accession, values_from = score) %>%
+    column_to_rownames("signature") %>%
+    as.matrix()
+  mat <- mat[sigs, smp$geo_accession, drop = FALSE]
+  rownames(mat) <- ifelse(rownames(mat) %in% names(fig$cluster_desc),
+                          gsub("\n", " - ", fig$cluster_desc[rownames(mat)]), rownames(mat))
+  df_col <- data.frame(population = as.character(smp$population),
+                       day = factor(smp$day, levels = fig$days),
+                       row.names = smp$geo_accession)
+  col.day <- setNames(fig$col.logFC[round(seq(1, 100, length.out = nlevels(df_col$day)))], levels(df_col$day))
+  cond <- paste(smp$population, smp$day)
+  pheatmap::pheatmap(mat,
+    scale = "row",
+    cluster_rows = FALSE,
+    cluster_cols = FALSE,
+    show_colnames = FALSE,
+    annotation_col = df_col,
+    annotation_colors = list(population = fig$col.population, day = col.day),
+    gaps_col = which(head(cond, -1) != tail(cond, -1)),
+    color = colorRampPalette(fig$HEATMAP_COLORS_BlueOrange)(100),
+    border_color = NA,
+    cellheight = 30,
+    fontsize = 16,
+    main = paste0(fig$label, " - ssGSEA score, z-score per cluster"))
+}
+
+# heatmap of the delta to the untreated resident AM (score minus mean score of the untreated resident AM, not scaled),
+# one column per mouse, colour scale symmetric around 0 (turquoise = lower, orange = higher than untreated resident AM)
+fig$LPS_grouped <- c("LPS_i", "LPS_iii", "LPS_v", "LPS_ii", "LPS_iv", "LPS_vi")  # induced clusters, then repressed clusters
+fig_plot_heatmap_delta <- function(sigs, gaps_row = NULL){
+  d <- fig_delta %>% filter(signature %in% sigs)
+  smp <- d %>%
+    distinct(geo_accession, title, population, day) %>%
+    arrange(population, day, title)
+  mat <- d %>%
+    dplyr::select(signature, geo_accession, delta) %>%
+    pivot_wider(names_from = geo_accession, values_from = delta) %>%
+    column_to_rownames("signature") %>%
+    as.matrix()
+  mat <- mat[sigs, smp$geo_accession, drop = FALSE]
+  rownames(mat) <- ifelse(rownames(mat) %in% names(fig$cluster_desc),
+                          gsub("\n", " - ", fig$cluster_desc[rownames(mat)]), rownames(mat))
+  df_col <- data.frame(population = as.character(smp$population),
+                       day = factor(smp$day, levels = fig$days),
+                       row.names = smp$geo_accession)
+  col.day <- setNames(fig$col.logFC[round(seq(1, 100, length.out = nlevels(df_col$day)))], levels(df_col$day))
+  cond <- paste(smp$population, smp$day)
+  lim <- max(abs(mat), na.rm = TRUE)
+  pheatmap::pheatmap(mat,
+    scale = "none",
+    breaks = seq(-lim, lim, length.out = 101),
+    cluster_rows = FALSE,
+    cluster_cols = FALSE,
+    show_colnames = FALSE,
+    annotation_col = df_col,
+    annotation_colors = list(population = fig$col.population, day = col.day),
+    gaps_col = which(head(cond, -1) != tail(cond, -1)),
+    gaps_row = gaps_row,
+    color = colorRampPalette(fig$HEATMAP_COLORS_BlueOrange)(100),
+    border_color = NA,
+    cellheight = 30,
+    fontsize = 16,
+    main = paste0(fig$label, "\ndelta ssGSEA score versus untreated resident AM"))
+}
+
+fig_plot_delta <- function(sigs){
+  toplot <- fig_delta %>%
+    filter(signature %in% sigs) %>%
+    fig_add_cluster() %>%
+    mutate(day_f = factor(day, levels = fig$days))
+  lab <- fig_stats %>%
+    filter(signature %in% sigs) %>%
+    fig_add_cluster() %>%
+    left_join(toplot %>% group_by(signature) %>% summarise(ymax = max(delta), .groups = "drop"), by = "signature") %>%
+    mutate(day_f = factor(day, levels = fig$days),
+           population = factor(population, levels = names(fig$col.population)))
+  ggplot(toplot, aes(x = day_f, y = delta, fill = population)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    geom_boxplot(outlier.shape = NA, alpha = 0.6, position = position_dodge(width = 0.8, preserve = "single")) +
+    geom_point(aes(colour = population), size = 3,
+               position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = 42),
+               show.legend = FALSE) +
+    geom_text(data = lab, aes(x = day_f, y = ymax, label = label, colour = population),
+              position = position_dodge(width = 0.8), vjust = -0.2, size = 9, show.legend = FALSE) +
+    facet_wrap(~ cluster, nrow = 1) +  # same y axis for all clusters
+    scale_fill_manual(values = fig$col.population, drop = FALSE) +
+    scale_colour_manual(values = fig$col.population, drop = FALSE) +
+    scale_y_continuous(expand = expansion(mult = c(0.05, 0.2))) +
+    labs(x = "day after intratracheal LPS", y = "Delta ssGSEA score\n(versus untreated resident AM)",
+         fill = "", title = fig$label) +
+    theme_bw() +
+    theme(text = element_text(size = 30), strip.background = element_blank(), legend.position = "top")
+}
+
+```
+
+## ssGSEA score per mouse (boxplots)
+
+```{r Mould_fig_boxplot_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+fig_plot_box(fig$sets$LPS)
+
+```
+
+## Heatmap of the ssGSEA scores
+
+```{r Mould_fig_heatmap_LPS, echo=TRUE, fig.width=14, fig.height=5}
+
+fig_plot_heatmap(fig$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, clusters in the order i to vi
+
+```{r Mould_fig_heatmap_delta_LPS, echo=TRUE, fig.width=14, fig.height=5.5}
+
+fig_plot_heatmap_delta(fig$sets$LPS)
+
+```
+
+### Delta to the untreated resident AM, induced (i, iii, v) then repressed (ii, iv, vi) clusters
+
+```{r Mould_fig_heatmap_delta_LPS_grouped, echo=TRUE, fig.width=14, fig.height=5.8}
+
+fig_plot_heatmap_delta(fig$LPS_grouped, gaps_row = 3)
+
+```
+
+## Delta to the untreated resident AM
+
+```{r Mould_fig_delta_LPS, echo=TRUE, fig.width=34, fig.height=9}
+
+fig_plot_delta(fig$sets$LPS)
+
+```
+
+```{r Mould_fig_delta_maturation, echo=TRUE, fig.width=14, fig.height=9}
+
+fig_plot_delta(fig$sets$Maturation)
+
+```
+
+## Delta to the untreated resident AM, induced (i, iii, v) then repressed (ii, iv, vi) clusters
+
+Same data and statistics as above, with the induced clusters on the first row and the repressed clusters on the second row (final figure panel).
+
+```{r Mould_fig_delta_LPS_grouped, echo=TRUE, fig.width=20, fig.height=17}
+
+fig_cluster_desc_orig <- fig$cluster_desc
+fig$cluster_desc <- fig$cluster_desc[fig$LPS_grouped]   # facet order: i, iii, v, then ii, iv, vi
+print(fig_plot_delta(fig$LPS_grouped) + facet_wrap(~ cluster, nrow = 2))
+fig$cluster_desc <- fig_cluster_desc_orig
+
+```
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

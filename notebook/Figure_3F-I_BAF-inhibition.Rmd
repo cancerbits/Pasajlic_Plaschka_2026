@@ -1,0 +1,620 @@
+---
+title: "Figure 3F-I, Extended Data Fig. 2c - BAF inhibition during late maturation"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(msigdbr)
+library(clusterProfiler)  # only for enrichment
+library(enrichplot)       # to visualize enrichment
+library(data.table)
+library(stringr)
+library(readr)
+library(tidyverse)
+library(GSVA)
+library(biomaRt)
+library(ggvenn)
+library(geneName)
+library(gplots)
+
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) 
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+
+```
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+## Input
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+We load the `dds` object initialized in `00_DESeq_RNA-maturation_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+universe_rna <- rownames(dds)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+
+dds$condition <- relevel(dds$condition, ref = var$condition[2])
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$condition[2]))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+switch <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.data.table %>%
+  filter(is.finite(padj),
+         padj <  cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH )
+
+DT::datatable(switch, extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = c("Figure 1C"))
+
+```
+
+
+
+
+### BAF inhibition data
+
+We load the `dds` object initialized in `00_DESeq-RNA-BAF_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, 'Fig3_run_DESeq_BAF-samples_designCondition_Wald.rds')
+
+baf <- readRDS(input)
+counts.keep <-  counts(baf, normalized = FALSE)
+universe_BAF <- rownames(baf)
+
+```
+
+### Geneset for enrichments
+
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+###### MSigDB ##################################################################
+GO_H_gene_sets = msigdbr(species = "mouse", category = "H")
+msigdbr_t2g_H = GO_H_gene_sets %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+C5 <- msigdbr(species = "mouse", category = "C5", subcategory = "BP")
+msigdbr_t2g_C5 = C5 %>% dplyr::distinct(gs_name, gene_symbol) %>% as.data.frame()
+
+####### ChEA_2022 ##############################
+
+ChEA_2022 <- read.table(file.path(RESOURCES_DIR, "ChEA_2022.txt"), sep = "\t", col.names = paste0("V",seq_len(4933)), fill = TRUE)
+ChEA_2022 <- ChEA_2022[,-2]
+rownames(ChEA_2022) <- ChEA_2022$V1
+ChEA_2022 <- ChEA_2022[,-1]
+ChEA_2022_convert <- list()
+
+for (i in 1: dim(ChEA_2022)[1]){
+ChEA_2022_convert[[rownames(ChEA_2022)[i]]] <-  data.frame(rep(rownames(ChEA_2022)[i], length(ChEA_2022[i,])),t(ChEA_2022[i,]))
+colnames(ChEA_2022_convert[[rownames(ChEA_2022)[i]]]) <- c("GeneSet", "GeneName")
+}
+ChEA_2022 <- rbindlist(ChEA_2022_convert)
+
+
+
+```
+
+
+
+# Analysis
+
+## Global effect of BAFi
+
+Here we look at the effect of BAF inhibitor, independently of the maturation.
+
+We perform differential expression of BAF at the concentration {0.016; 0.08; 0.4} compared to untreated macrophages at day 13.
+
+### BAF 0.4 versus untreated
+
+```{r message=FALSE, warning=FALSE}
+res <- list()
+moduleRegs <- list()
+var <- list()
+var$concentration <- c( "untreated", "0.4")
+var$ref <- "untreated"
+
+contrast_name <- paste0(var$concentration[2], "_vs_", var$ref)
+baf$concentration <- relevel(baf$concentration, ref = var$ref)
+
+```
+
+```{r message=FALSE, warning=FALSE}
+
+res[[contrast_name]] <- run_DE(baf, contrast_vector = c("concentration", var$concentration[2], var$ref))  
+
+res[[contrast_name]]$concentration <- var$concentration[2]
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(moduleRegs[[contrast_name]], extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')), 
+              caption = contrast_name)
+
+```
+
+
+### BAF 0.08 versus untreated
+
+
+```{r message=FALSE, warning=FALSE}
+var$concentration <- c( "untreated", "0.08")
+var$ref <- "untreated"
+contrast_name <- paste0(var$concentration[2], "_vs_", var$ref)
+baf$concentration <- relevel(baf$concentration, ref = var$ref)
+```
+
+```{r message=FALSE, warning=FALSE}
+res[[contrast_name]] <- run_DE(baf, contrast_vector  = c("concentration", var$concentration[2], var$ref))  
+res[[contrast_name]]$concentration <- var$concentration[2]
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(moduleRegs[[contrast_name]], extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+
+### BAF 0.016 versus untreated
+
+
+```{r message=FALSE, warning=FALSE}
+var$concentration <- c( "untreated", "0.016")
+var$ref <- "untreated"
+contrast_name <- paste0(var$concentration[2], "_vs_", var$ref)
+baf$concentration <- relevel(baf$concentration, ref = var$ref)
+
+```
+
+```{r message=FALSE, warning=FALSE}
+res[[contrast_name]] <- run_DE(baf, contrast_vector  = c("concentration", var$concentration[2], var$ref))  
+res[[contrast_name]]$concentration <- var$concentration[2]
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(moduleRegs[[contrast_name]], extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = contrast_name)
+
+```
+
+
+
+
+### Combined list of DEG for all concentration
+
+```{r message=FALSE, warning=FALSE}
+
+combined <- dplyr::bind_rows(moduleRegs) %>%
+  group_by(gene_id) %>%
+  summarise(
+    concentration = paste(unique(concentration), collapse = ", "),
+    log2FoldChange = sign(last(log2FoldChange)),            # take sign of most extreme value
+    rownames = first(rownames),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  )
+
+DT::datatable(as.data.table(combined), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "Supplementary Figure 2C")
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows(moduleRegs) %>%
+  dplyr::select(gene_id, concentration, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = concentration,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+logFC_ordered <- logFC %>%
+  arrange(desc(`0.4`))
+
+
+DT::datatable(as.data.table(logFC_ordered), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+### heatmap
+
+
+```{r fig.height=60, fig.width=5, message=FALSE, warning=FALSE, include=FALSE, out.width='100%'}
+sample_selec <- c(rownames(colData(baf)))
+
+df_col <- as.data.frame(colData(baf)[sample_selec, c( "concentration", "BR")])
+df_col$concentration <- factor(df_col$concentration, levels = c("untreated", "0.016","0.08", "0.4"))
+df_col <- df_col[order(df_col$concentration),]
+
+genes_in_order <- logFC_ordered$gene_id
+
+# Ensure toplot rows match logFC_ordered
+toplot <- log2(counts.keep[genes_in_order, rownames(df_col)] + 1)
+
+gene_symbols <- combined[combined$gene_id %in% rownames(toplot), c("gene_id", "gene_name")] 
+# Set of genes to label (Ensembl or Symbol, depending on your tracking)
+genes_to_label <- switch$gene_name
+
+# Create label vector: symbols for selected, empty for others
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label, gene_symbols$gene_name, "")
+
+
+# Main expression heatmap
+p1 <- pheatmap::pheatmap(
+  toplot,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  annotation_col = df_col,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  scale = "row",
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize_row = 6,
+  cellheight = 2,
+  
+  main = paste0("BAFi at day 13", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA
+)
+
+
+```
+
+
+
+```{r Sup-Fig_2C, echo=TRUE, fig.height=10, fig.width=5, message=FALSE, warning=FALSE, out.width='100%'}
+
+p1
+
+```
+
+
+
+
+
+
+## Intersection switch UP / BAFi DOWN
+
+```{r Figure_3G_venn, message=FALSE, warning=FALSE}
+
+baf_down <- unique(combined$gene_name[combined$log2FoldChange<0])
+switch_up <- switch$gene_name[switch$log2FoldChange>0]
+
+baf_up <- unique(combined$gene_name[combined$log2FoldChange>0])
+switch_down <- switch$gene_name[switch$log2FoldChange<0]
+
+
+ggvenn(list(switch_up = switch_up,
+          baf_down = baf_down))
+
+```
+
+
+```{r Fig_3G_heatmap, echo=TRUE, fig.height=15, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+
+sample_selec <- c(rownames(colData(baf)))
+gene_selec <- unique(switch$gene_id[switch$gene_name %in% intersect(switch_up, baf_down)])
+
+df_col <- as.data.frame(colData(baf)[sample_selec, c( "concentration", "BR")])
+df_col$concentration <- factor(df_col$concentration, levels = c("untreated", "0.016","0.08", "0.4"))
+df_col <- df_col[order(df_col$concentration),]
+
+toplot <- log2(counts.keep[rownames(counts.keep) %in% gene_selec, rownames(df_col)]+1)
+
+# calculate percentile per row to threshold
+q <- apply(toplot, 1, FUN = function(x){
+  quantile(x, probs = c(cfg$percentile[1],cfg$percentile[2]))})
+for(i in 1:dim(toplot)[1]){
+  toplot[i,] <- sapply(toplot[i,],  FUN = function(x){
+    if(x < q[1,i]){x <- q[1,i]}
+    if(x > q[2,i]){x <- q[2,i]}
+    else{x <- x}
+  })
+}
+
+
+gene_symbols <- switch[switch$gene_id %in% rownames(toplot), c("gene_id", "gene_name")] 
+# Set of genes to label (Ensembl or Symbol, depending on your tracking)
+genes_to_label <- switch_up[switch_up %in% baf_down]  # or however you define it
+
+# Create label vector: symbols for selected, empty for others
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label, gene_symbols$gene_name, "")
+
+# Call pheatmap
+pheatmap::pheatmap(toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = TRUE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = TRUE,
+  cellwidth = 15,
+  cellheight = 5,
+  fontsize_row = 6,
+  
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 14,
+  main = paste0("\n( n = ", dim(toplot)[1], " )"),
+  border_color = NA
+)
+
+DT::datatable(as.data.table(toplot), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "Figure 3G - Gene expression")
+
+```
+We calculate the significativity of the overlap between genes down regulated by BAFi and UP regulated during the switch doing hypergeometric test using phyper:
+
+```{r}
+baf_down <- unique(combined$gene_id[combined$log2FoldChange<0])
+switch_up <- switch$gene_id[switch$log2FoldChange>0]
+
+venn(list("BAF DOWN" = baf_down,  "universe_RNA" = universe_rna))
+venn(list( "SWITCH UP" = switch_up, "universe_BAF" = universe_BAF))
+
+universe <- unique(c(intersect(universe_BAF, universe_rna), baf_down, switch_up))
+# overlaps
+k <- length(intersect(baf_down, switch_up))       # observed overlap
+m <- length(intersect(baf_down, universe))      # size of set A
+n <- length(setdiff(universe, baf_down))        # not in A
+K <- length(intersect(switch_up, universe))      # size of set B
+
+pval <- phyper(k - 1, m, n, K, lower.tail = FALSE)
+
+```
+The probability of observing ≥ k = 93 overlaps by chance is `r pval`. 
+
+There are 93 genes that are UP in the switch/maturation, but kept down because of BAFi.
+
+We perform enrichment analysis of these 93 genes.
+
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+baf_down <- unique(combined$gene_name[combined$log2FoldChange<0])
+switch_up <- switch$gene_name[switch$log2FoldChange>0]
+
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+background <-  (mcols(baf))$gene_name
+background_h <-  mousegnameConverter(data.frame(MGI.symbol = background), colname = "MGI.symbol")
+
+signature <-  unique(switch_up[switch_up %in% baf_down])
+signature_h <-  mousegnameConverter(data.frame(MGI.symbol = signature), colname = "MGI.symbol")
+
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = msigdbr_t2g_C5)
+ego_ChEA <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = ChEA_2022, minGSSize = 10, maxGSSize = 5000)
+
+
+if(dim(ego_module1_H)[1]>0){
+barplot(ego_module1_H, title = "Hallmark enrichment")  + viridis::scale_fill_viridis()
+}
+
+if(dim(ego_module1_C5)[1]>0){
+barplot(ego_module1_C5, title = "MSigDB c5 enrichment")  + viridis::scale_fill_viridis()
+}
+
+if(dim(ego_ChEA)[1]>0){
+barplot(ego_ChEA, title = "ChEA enrichment")  + viridis::scale_fill_viridis()
+}
+
+
+
+DT::datatable(as.data.table(ego_ChEA), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "Figure 3H - ChEA enrichment")
+
+```
+
+
+### intersection switch DOWN / BAFi UP
+
+```{r Figure3I_venn, message=FALSE, warning=FALSE}
+
+
+ggvenn(list(
+          switch_down = switch_down,
+          baf_up = baf_up))
+
+```
+
+
+```{r Fig_3I_heatmap, echo=TRUE, fig.height=15, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+sample_selec <- c(rownames(colData(baf)))
+gene_selec <- unique(switch$gene_id[switch$gene_name %in% switch_down[switch_down %in% baf_up]])
+
+df_col <- as.data.frame(colData(baf)[sample_selec, c( "concentration", "BR")])
+df_col$concentration <- factor(df_col$concentration, levels = c("untreated", "0.016","0.08", "0.4"))
+df_col <- df_col[order(df_col$concentration),]
+
+toplot <- log2(counts.keep[rownames(counts.keep) %in% gene_selec, rownames(df_col)]+1)
+
+# calculate percentile per row to threshold
+q <- apply(toplot, 1, FUN = function(x){
+  quantile(x, probs = c(cfg$percentile[1],cfg$percentile[2]))})
+for(i in 1:dim(toplot)[1]){
+  toplot[i,] <- sapply(toplot[i,],  FUN = function(x){
+    if(x < q[1,i]){x <- q[1,i]}
+    if(x > q[2,i]){x <- q[2,i]}
+    else{x <- x}
+  })
+}
+
+
+gene_symbols <- switch[switch$gene_id %in% rownames(toplot), c("gene_id", "gene_name")] 
+# Set of genes to label (Ensembl or Symbol, depending on your tracking)
+genes_to_label <- switch_down[switch_down %in% baf_up]  # or however you define it
+
+# Create label vector: symbols for selected, empty for others
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label, gene_symbols$gene_name, "")
+
+# Call pheatmap
+pheatmap::pheatmap(toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = TRUE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = TRUE,
+  cellwidth = 15,
+  cellheight = 5,
+  fontsize_row = 6,
+  
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 14,
+  main = paste0("\n( n = ", dim(toplot)[1], " )"),
+  border_color = NA
+)
+
+DT::datatable(as.data.table(toplot), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = "Figure 3I - Gene expression")
+
+```
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

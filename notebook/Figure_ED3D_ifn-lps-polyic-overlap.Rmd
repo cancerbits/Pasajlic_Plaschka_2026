@@ -1,0 +1,123 @@
+---
+title: "Extended Data Fig. 3D - Overlap of IFN-I, LPS and poly(I:C) response clusters (Jaccard index)"
+author: 'Maud Plaschka'
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+To quantify the similarity of the transcriptional responses across stimuli, the response genes of IFN-I, poly(I:C) and LPS in immature and mature macrophages were stratified into six clusters per stimulus (i-vi, defined in `Figure_4C-H_ifn-response-memory` and `Figure_5B-F_polyIC-LPS-response`):
+
+- (i) response genes in immature macrophages only, UP
+- (ii) response genes in immature macrophages only, DOWN
+- (iii) response genes in both mature and immature macrophages, UP
+- (iv) response genes in both mature and immature macrophages, DOWN
+- (v) response genes in mature macrophages only, UP
+- (vi) response genes in mature macrophages only, DOWN
+
+For every pair of stimuli, the Jaccard index J(A,B) = |A ∩ B| / |A ∪ B| is computed between all cluster pairs (Extended Data Fig. 3D: LPS vs IFN-I, upper panel; poly(I:C) vs IFN-I, lower panel). The LPS vs poly(I:C) comparison is Fig. 5C (`Figure_5B-F_polyIC-LPS-response`).
+
+**Input:** `results/gene-sets/IFN_sets.csv`, `results/gene-sets/polyIC_sets.csv`, `results/gene-sets/LPS_sets.csv`, written by the notebooks `Figure_4C-H_ifn-response-memory` and `Figure_5B-F_polyIC-LPS-response`.
+
+# Configuration set-up
+
+```{r message=FALSE, warning=FALSE}
+library(pheatmap)
+library(tidyverse)
+
+cfg <- list()
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+```
+
+# Input
+
+```{r message=FALSE, warning=FALSE}
+read_sets <- function(name) {
+  f <- file.path(RESULTS_DIR, "gene-sets", paste0(name, "_sets.csv"))
+  require_input(f, "run notebooks Figure_4C-H_ifn-response-memory and Figure_5B-F_polyIC-LPS-response first")
+  df <- readr::read_csv(f, show_col_types = FALSE)
+  df %>%
+    group_by(cluster) %>%
+    summarise(genes = list(unique(gene_name)), .groups = "drop") %>%
+    deframe()
+}
+
+ifn_list  <- read_sets("IFN")
+poly_list <- read_sets("polyIC")
+lps_list  <- read_sets("LPS")
+
+lengths(ifn_list)
+lengths(poly_list)
+lengths(lps_list)
+```
+
+# Jaccard index
+
+```{r}
+compute_jaccard <- function(A, B) {
+  mat <- matrix(0, 
+                nrow = length(A), 
+                ncol = length(B),
+                dimnames = list(names(A), names(B)))
+
+  for (i in seq_along(A)) {
+    for (j in seq_along(B)) {
+      inter <- length(intersect(A[[i]], B[[j]]))
+      uni   <- length(union(A[[i]], B[[j]]))
+      mat[i, j] <- ifelse(uni > 0, inter / uni, 0)
+    }
+  }
+  return(mat)
+}
+
+lps_ifn  <- compute_jaccard(lps_list, ifn_list)
+poly_ifn <- compute_jaccard(poly_list, ifn_list)
+```
+
+## LPS versus IFN-I
+
+```{r Extended_Data_Fig_3D_LPS-IFN, fig.height=6, fig.width=6}
+pheatmap(lps_ifn,
+         main = "LPS vs IFN",
+         color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+         breaks = seq(0, 0.8, length.out = 101),
+         display_numbers = TRUE,
+         number_format = "%.2f",
+         cluster_rows = FALSE, cluster_cols = FALSE)
+```
+
+## poly(I:C) versus IFN-I
+
+```{r Extended_Data_Fig_3D_polyIC-IFN, fig.height=6, fig.width=6}
+pheatmap(poly_ifn,
+         main = "PolyIC vs IFN",
+         color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+         breaks = seq(0, 0.8, length.out = 101),
+         display_numbers = TRUE,
+         number_format = "%.2f",
+         cluster_rows = FALSE, cluster_cols = FALSE)
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```

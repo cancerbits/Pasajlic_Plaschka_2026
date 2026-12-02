@@ -1,0 +1,184 @@
+---
+title: "maturation versus LPS response clusters per sample (Han et al. 2023, Mould et al. 2017)"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document:
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Aim
+
+Scatter plots of the maturation scores (x axis: Maturation.UP, Maturation.DOWN, maturation index) against the LPS response clusters i to vi of Figure 5 (y axis), in the two in vivo LPS datasets of Figure 5 / Figure S3:
+
+- [GSE225406](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE225406), Han et al., _J Immunol_ 2023: resident AM and bone marrow-derived recruited macrophages, day 0 (resident only), 1, 3 and 7 after LPS.
+- [GSE94749](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE94749), Mould et al., _Am J Respir Cell Mol Biol_ 2017: resident and recruited AM, day 0 (resident only), 3, 6, 9 and 12 after LPS.
+
+Both datasets are bulk RNA-Seq, so **one dot is one sample (one mouse, sorted population)**, coloured by population and shaped by day after LPS.
+
+The ssGSEA scores are **not** recomputed here: they are read from the output of `Figure_5G-ED4A_in-vivo-LPS_han.Rmd` and `Figure_ED4B-C_in-vivo-LPS_mould.Rmd` (same input as `Figure_5G-ED4_in-vivo-LPS_combined.Rmd`), which have to be run first.
+
+The maturation index is computed per dataset as z(Maturation.UP) minus z(Maturation.DOWN), z-scores across the samples of the dataset (same definition as in `Additional_covid-bal_liao-grant.Rmd`).
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(data.table)
+library(ggplot2)
+library(tidyverse)
+
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+cfg$SEED <- 12345
+set.seed(cfg$SEED)
+
+# input: per-sample ssGSEA scores written by Figure_5G-ED4A_in-vivo-LPS_han.Rmd and Figure_ED4B-C_in-vivo-LPS_mould.Rmd
+cfg$SCORES_HAN   <- file.path(RESULTS_DIR, "Han_GSE225406_ssGSEA_scores.tsv")
+cfg$SCORES_MOULD <- file.path(RESULTS_DIR, "reanalysis", "GSE94749_Mould_ssGSEA_per-sample.csv")
+
+cfg$OUT_DIR <- file.path(RESULTS_DIR, "reanalysis")
+dir.create(cfg$OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+cfg$datasets <- c("Han" = "Han et al. 2023 (GSE225406)",
+                  "Mould" = "Mould et al. 2017 (GSE94749)")
+
+cfg$maturation <- c("Maturation.UP", "Maturation.DOWN", "Maturation.index")
+
+# induced clusters (i, iii, v) on the first row, repressed clusters (ii, iv, vi) on the second row
+cfg$LPS <- c("LPS_i", "LPS_iii", "LPS_v", "LPS_ii", "LPS_iv", "LPS_vi")
+cfg$cluster_desc <- c("LPS_i"   = "i\nimmature-specific, up",
+                      "LPS_iii" = "iii\nshared, up",
+                      "LPS_v"   = "v\nmature-specific, up",
+                      "LPS_ii"  = "ii\nimmature-specific, down",
+                      "LPS_iv"  = "iv\nshared, down",
+                      "LPS_vi"  = "vi\nmature-specific, down")
+
+# populations with the maturation time palette of Figure 1 (as in Figure_5G-ED4_in-vivo-LPS_combined.Rmd)
+cfg$col.population <- c("resident" = "#225ea8",
+                        "recruited" = "#41b6c4")
+
+```
+
+# Data
+
+```{r message=FALSE, warning=FALSE}
+
+if(!file.exists(cfg$SCORES_HAN))   stop("Missing ", cfg$SCORES_HAN, ": please run Figure_5G-ED4A_in-vivo-LPS_han.Rmd first.")
+if(!file.exists(cfg$SCORES_MOULD)) stop("Missing ", cfg$SCORES_MOULD, ": please run Figure_ED4B-C_in-vivo-LPS_mould.Rmd first.")
+
+# Han et al.: AM = resident alveolar macrophages, BM-Mac = bone marrow-derived recruited macrophages
+han <- fread(cfg$SCORES_HAN, data.table = FALSE) %>%
+  transmute(dataset = "Han",
+            signature = as.character(signature),
+            geo_accession, title,
+            population = recode(cell_type, "AM" = "resident", "BM-Mac" = "recruited"),
+            day = as.numeric(day),
+            score)
+
+# Mould et al.: resident and recruited alveolar macrophages
+mould <- fread(cfg$SCORES_MOULD, data.table = FALSE) %>%
+  transmute(dataset = "Mould",
+            signature = as.character(gene_set),
+            geo_accession, title,
+            population = as.character(population),
+            day = as.numeric(as.character(day)),
+            score)
+
+# one row per sample, one column per signature, plus the maturation index
+wide <- bind_rows(han, mould) %>%
+  filter(signature %in% c("Maturation.UP", "Maturation.DOWN", cfg$LPS)) %>%
+  pivot_wider(id_cols = c(dataset, geo_accession, title, population, day),
+              names_from = signature, values_from = score) %>%
+  group_by(dataset) %>%
+  mutate(Maturation.index = as.numeric(scale(Maturation.UP)) - as.numeric(scale(Maturation.DOWN))) %>%
+  ungroup() %>%
+  mutate(population = factor(population, levels = names(cfg$col.population)))
+
+stopifnot(!anyNA(wide$population), !anyNA(wide$day),
+          all(c("Maturation.UP", "Maturation.DOWN", cfg$LPS) %in% colnames(wide)))
+
+wide %>% dplyr::count(dataset, population, day, name = "n_samples")
+
+fwrite(wide, file.path(cfg$OUT_DIR, "Han-Mould_maturation-vs-LPS_per-sample.tsv"), sep = "\t")
+
+```
+
+# Plot function
+
+Spearman correlation over all samples of the dataset is given in each panel (descriptive only: small n, and population and day are mixed).
+
+```{r message=FALSE, warning=FALSE}
+
+plot_scatter <- function(ds, x_sig){
+  d <- wide %>%
+    filter(dataset == ds) %>%
+    pivot_longer(all_of(cfg$LPS), names_to = "signature", values_to = "lps_score") %>%
+    mutate(panel = factor(cfg$cluster_desc[signature], levels = cfg$cluster_desc),
+           day_f = factor(day, levels = sort(unique(day))))
+  lab <- d %>%
+    group_by(panel) %>%
+    summarise(rho = cor(.data[[x_sig]], lps_score, method = "spearman"), .groups = "drop") %>%
+    mutate(label = paste0("rho = ", round(rho, 2)))
+  ggplot(d, aes(x = .data[[x_sig]], y = lps_score)) +
+    geom_point(aes(colour = population, shape = day_f), size = 4, alpha = 0.85) +
+    geom_text(data = lab, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+              hjust = -0.1, vjust = 1.3, size = 5) +
+    facet_wrap(~ panel, nrow = 2, scales = "free_y") +
+    scale_colour_manual(values = cfg$col.population, drop = FALSE) +
+    scale_shape_manual(values = c(16, 17, 15, 18, 8, 4)[seq_len(nlevels(d$day_f))]) +
+    theme_minimal() +
+    theme(text = element_text(size = 20), legend.position = "bottom", strip.background = element_blank()) +
+    labs(x = if(x_sig == "Maturation.index") "Maturation.index (z(UP) - z(DOWN))" else paste(x_sig, "(ssGSEA score)"),
+         y = "LPS cluster (ssGSEA score)", colour = NULL, shape = "day after LPS",
+         title = paste0(cfg$datasets[ds], " - ", x_sig, " versus LPS clusters"))
+}
+
+```
+
+# Han et al. 2023 (GSE225406)
+
+```{r Han_scatter_maturation_LPS, echo=TRUE, fig.height=11, fig.width=16, out.width='100%', message=FALSE, warning=FALSE}
+
+for(x_sig in cfg$maturation) print(plot_scatter("Han", x_sig))
+
+```
+
+# Mould et al. 2017 (GSE94749)
+
+```{r Mould_scatter_maturation_LPS, echo=TRUE, fig.height=11, fig.width=16, out.width='100%', message=FALSE, warning=FALSE}
+
+for(x_sig in cfg$maturation) print(plot_scatter("Mould", x_sig))
+
+```
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+```

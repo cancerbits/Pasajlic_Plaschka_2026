@@ -1,0 +1,149 @@
+---
+title: "Mice BM-derived macrophages +/- BAF inhibitor bulk RNA-Seq"
+author: "Maud Plaschka"
+date: '2025-05-13'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+In this report, we are initializing the dds object for DESeq2 differential expression analysis of the RNA-Seq data containing the BAFi experiment.
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+library(DESeq2)
+library(SummarizedExperiment)
+library(edgeR)
+library(dplyr)
+library(DT)
+library(stringr)
+
+```
+
+
+## Input
+
+We start with the `nfcore_rnaseq`, `star_salmon` output `salmon.merged.gene_counts.rds`.
+
+```{r message=FALSE, warning=FALSE}
+# Read the data into R
+path <- COUNTS_RNA_BAFI_LPS_POLYIC
+require_input(path, "download the count table of GEO series GSE335796, see data/README.md")
+
+```
+
+## Output
+
+`dds` object is saved in `results` folder and named as the following `00_DESeq_poly-LPS-init.rds`
+
+```{r message=FALSE, warning=FALSE}
+out  <- file.path(RESULTS_DIR, '00_DESeq_poly-LPS-init.rds')
+
+
+```
+
+
+# Samples selection
+
+In this `dds` object, we keep only samples related to the poly(I:C)/LPS experiment. 
+
+```{r message=FALSE, warning=FALSE}
+
+data <- readRDS(path)
+data <- data[, ! grepl("baf|d14|d11|IFN", colnames(data) )]
+data <- data[, ! grepl("BR1_9dp_d14_untreated|BR3_9dp_d13_untreated", colnames(data) )]
+
+seqdata <- assay(data, 'counts') 
+seqdata <- apply(seqdata, 2, as.numeric)
+seqdata <- as.matrix(seqdata)
+seqdata <- round(seqdata)
+
+rownames(seqdata) <- rownames(assay(data))
+
+sampleinfo <- colData(data) %>%
+  as.data.frame() %>%
+  mutate(time = str_extract(names, "d11|d10|d14|d13"),
+         group = str_extract(names, "untreated|I_IFN|II_IFN|polyIC|LPS|baf"), 
+         BR = str_extract(names, "BR1|BR2|BR3|BR4|BR5|BR6")) %>%
+  mutate(condition = paste0(group, "_", time))
+
+
+DT::datatable(sampleinfo, extensions = 'Buttons', 
+               options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+# Differential expression analysis set-up
+
+## filter low expressed genes 
+
+
+```{r message=FALSE, warning=FALSE}
+# Obtain CPMs
+myCPM <- cpm(seqdata)
+# Which values in myCPM are greater than 0.3?
+thresh <- myCPM > 0.3
+# we would like to keep genes that have at least 3 TRUES in each row of thresh
+keep1 <- rowSums(thresh) >= 3
+# Subset the rows of countdata to keep the more highly expressed genes
+counts.keep <- seqdata[keep1,]
+
+keep2 <- rowSums((counts.keep) > 10) >= 3
+counts.keep <- counts.keep[keep2,]
+
+
+```
+
+
+- using CPM, we kept genes that have with CPM > 0.3 in at least 3 replicates (=minimum number of replicates in a treatment condition): removing `r summary(keep1)["FALSE"]` genes
+
+- using rowSums removing genes with less than 3 replicates above an expression of 10: removing another `r summary(keep2)["FALSE"]` genes
+
+We thus work on `r summary(keep2)["TRUE"]` transcripts.
+
+
+## Run DESeq
+
+```{r echo=TRUE}
+# init DESeq object
+dds <- DESeqDataSetFromMatrix(countData = counts.keep,
+                              colData = sampleinfo[rownames(sampleinfo) %in% colnames(counts.keep),],
+                              design = ~ condition)
+
+# It is absolutely critical that the columns of the count matrix and the rows of the column data (information about samples) are in the same order. DESeq2 will not make guesses as to which column of the count matrix belongs to which row of the column data, these must be provided to DESeq2 already in consistent order.
+# all(rownames(colData(dds)) == colnames(dds))
+
+mcols(dds) <- data@elementMetadata[data@elementMetadata$gene_id %in% rownames(dds),]
+# run DESeq
+dds <- DESeq(dds)
+
+saveRDS(dds, out)
+
+```
+
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

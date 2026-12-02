@@ -1,0 +1,304 @@
+---
+title: "Figure 1G - Residency scores in sorted tissue-resident macrophages (Lavin et al., Cell 2014)"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(data.table)
+library(stringr)
+library(readr)
+library(tidyverse)
+library(GSVA)
+library(biomaRt)
+
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+```
+
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+## Input
+
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+We load the `dds` object initialized in `00_DESeq_RNA-maturation_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+universe_rna <- rownames(dds)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+
+dds$condition <- relevel(dds$condition, ref = var$condition[2])
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$condition[2]))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+switch <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.data.table %>%
+  filter(is.finite(padj),
+         padj <  cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH )
+
+
+# Query Ensembl BioMart once and keep the result in resources/ (cache_file), so that
+# re-running the notebook does not depend on the Ensembl web service being reachable.
+# Ensembl 116 (June 2026) is the last Ensembl release with BioMart; www.ensembl.org no
+# longer serves it, so the query goes to the Ensembl 116 archive site.
+# Delete the cache file to query Ensembl again.
+ENSEMBL_HOST <- "https://jun2026.archive.ensembl.org"  # Ensembl 116
+
+# The same BioMart query sent as a GET request (in batches of genes), used when
+# getBM() is refused with "HTTP 405 Method Not Allowed" (getBM sends POST requests).
+getBM_via_get <- function(attributes, filters, values, batch_size = 200) {
+  values <- unique(values)
+  batches <- split(values, ceiling(seq_along(values) / batch_size))
+  res <- lapply(batches, function(v) {
+    xml <- paste0('<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE Query>',
+                  '<Query virtualSchemaName="default" formatter="TSV" header="0" uniqueRows="1" datasetConfigVersion="0.6">',
+                  '<Dataset name="mmusculus_gene_ensembl" interface="default">',
+                  '<Filter name="', filters, '" value="', paste(v, collapse = ","), '"/>',
+                  paste0('<Attribute name="', attributes, '"/>', collapse = ""),
+                  '</Dataset></Query>')
+    txt <- readLines(paste0(ENSEMBL_HOST, "/biomart/martservice?query=", utils::URLencode(xml, reserved = TRUE)),
+                     warn = FALSE)
+    if (length(txt) > 0 && grepl("ERROR", txt[1])) stop(txt[1], call. = FALSE)
+    if (length(txt) == 0) return(NULL)
+    data.table::fread(text = paste(txt, collapse = "\n"), sep = "\t", header = FALSE,
+                      colClasses = "character", col.names = attributes, fill = TRUE)
+  })
+  as.data.frame(data.table::rbindlist(res))
+}
+
+getBM_cached <- function(cache_file, attributes, filters, values) {
+  if (file.exists(cache_file)) {
+    message("Reading cached Ensembl mapping: ", cache_file)
+    return(as.data.frame(data.table::fread(cache_file, colClasses = "character")))
+  }
+  mapping <- tryCatch({
+    mart <- useEnsembl(biomart = "genes", dataset = "mmusculus_gene_ensembl", host = ENSEMBL_HOST)
+    getBM(attributes = attributes, filters = filters, values = values, mart = mart)
+  }, error = function(e) {
+    message("getBM() failed (", conditionMessage(e), "); sending the same query as GET requests")
+    tryCatch(getBM_via_get(attributes, filters, values),
+             error = function(e2) stop("Could not query Ensembl BioMart at ", ENSEMBL_HOST, ": ",
+                                       conditionMessage(e2), call. = FALSE))
+  })
+  if (nrow(mapping) == 0)
+    stop("The Ensembl BioMart query returned no rows.", call. = FALSE)
+  dir.create(dirname(cache_file), recursive = TRUE, showWarnings = FALSE)
+  data.table::fwrite(mapping, cache_file, sep = "\t")
+  mapping
+}
+
+# Map Ensembl gene IDs to NCBI RefSeq mRNA accessions (Ensembl, mouse)
+mapping <- getBM_cached(
+  cache_file = file.path(RESOURCES_DIR, "ensembl", "Figure_1G_ensembl-gene_refseq-mrna.tsv"),
+  attributes = c("ensembl_gene_id", "refseq_mrna"),  # only what you need
+  filters = "ensembl_gene_id",
+  values = switch$gene_id
+)
+
+# Merge with your existing table
+switch <- switch %>%
+  as.data.table() %>%
+  left_join(mapping, by = c("gene_id" = "ensembl_gene_id"))
+
+
+DT::datatable(switch, extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = c("Figure 1C"))
+
+```
+
+
+
+### [Lavin et al. _Cell_ (2014)](https://pubmed.ncbi.nlm.nih.gov/25480296/)
+
+Bulk RNA-Seq of sorted tissue-resident macrophages from different tissues. 
+
+Table can be downloaded [here](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE63340).
+
+_`.tsv` table has to be stored in `resources`._
+
+```{r echo=TRUE}
+input <- file.path(RESOURCES_DIR, 'Lavin-2014_GSE63340_OUT_merged4_norm.tsv')
+
+mac <- read_tsv(input)
+rownames(mac) <- mac$Genes
+expr_mat <- as.matrix(mac[,-c(1,2)])
+
+# Replace commas with dots and convert to numeric
+expr_mat <- apply(expr_mat, 2, function(x) as.numeric(gsub(",", ".", x)))
+rownames(expr_mat) <- mac$Genes
+expr_mat <- expr_mat[!duplicated(rownames(expr_mat)), ]
+
+# Double-check
+str(expr_mat[, 1:5])
+summary(expr_mat[, 1])
+
+
+```
+
+
+# Analysis
+
+## Maturation score
+
+```{r echo=TRUE}
+
+gene_list <- list("Score.UP" = unique(switch$refseq_mrna[switch$log2FoldChange > 0]),
+                  "Score.DOWN" = unique(switch$refseq_mrna[switch$log2FoldChange < 0]))
+
+# stop with a clear message instead of an obscure GSVA error if the gene sets are empty
+stopifnot("empty gene sets: the Ensembl mapping above did not work" =
+            all(lengths(gene_list) > 0) && any(unlist(gene_list) %in% rownames(expr_mat)))
+
+
+
+#  Create the parameter object for ssgsea
+param <- ssgseaParam(exprData = expr_mat, geneSets = gene_list)
+
+#  Run GSVA (or ssgsea)
+gsva_result <- gsva(param, verbose = TRUE)
+
+#  Extract results
+head(gsva_result)   # enrichment scores
+
+result <- gsva_result %>%
+  as.data.frame() %>%
+  rownames_to_column("score_type") %>% # move rownames to column
+  pivot_longer(
+    cols = -score_type,
+    names_to = "sample",
+    values_to = "score"
+  ) %>%
+  mutate(score = round(score, digits = 1)) %>%
+  separate(sample, into = c("replicate", "type"), sep = "_")  %>%
+  group_by(score_type, type) %>%
+  summarise(mean_score = mean(score, na.rm = TRUE), .groups = "drop") 
+
+result$type <- factor(result$type, levels = c( "Neutrophil", "Monocyte", "Peritoneum", "Lung", "Spleen", "Microglia","LI","SI","Kupffer"))
+
+result$score_type <- factor(result$score_type, levels = c("Score.UP", "Score.DOWN"))
+
+result <- result %>%
+  filter(type != "Neutrophil")
+
+```
+
+
+```{r Figure_1G, echo=TRUE, fig.width= 8, fig.height=10}
+
+
+ggplot(result, aes(x = score_type, y = (type), fill = mean_score)) +
+  geom_tile(stat = "identity", height = 1) +
+    geom_text(aes(label = mean_score), size = 10) +
+
+  scale_fill_viridis_c() +
+  theme_bw() +
+  theme(
+    text = element_text(size = 30),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+    strip.placement = "outside",               # Put strip on the outside
+    strip.background = element_blank(),        # Optional: remove background for cleaner look
+    strip.text.y.left = element_text(angle = 0)  # Optional: horizontal facet labels
+  ) +
+  guides(fill = guide_colourbar(title = "Residency score")) 
+  
+```
+
+
+
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

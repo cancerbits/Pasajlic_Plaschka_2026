@@ -1,0 +1,465 @@
+---
+title: "Figure 1D-F - Maturation scores in the Tabula Muris Senis atlas"
+author: "Maud Plaschka"
+date: "`r Sys.Date()`"
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = FALSE,
+                      dev = c("png", "pdf"))
+
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Configuration set-up
+
+## Libraries
+
+```{r}
+library(Seurat)
+library(patchwork)
+library(dplyr)
+library(tidyverse)
+library(RColorBrewer)
+library(DT)
+library(viridis)
+library(gprofiler2)
+library(pheatmap)
+library(SCpubr)
+library(ggvenn)
+library(DESeq2)
+library(data.table)
+library(ggrastr)
+```
+
+## Variables
+
+```{r}
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+
+```
+
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+## Input
+
+### Tabula Muris Senis
+
+We work with the The Tabula Muris Senis dataset, a single-cell transcriptomic atlas that characterizes ageing tissues in the mouse.
+
+The [.rds (Seurat v5)](https://datasets.cellxgene.cziscience.com/2a37a272-6f79-436b-ae11-c1b0b1f293dd.rds) object has been downloaded and saved as `resources/Tabula-Muris-Senis_Ageing-Atlas/TabulaMurisSenis.rds` (see `resources/README.md`).
+
+- Reference publication : [The Tabula Muris Consortium, Nature (2020)](https://www.nature.com/articles/s41586-020-2496-1)
+
+- Raw data [GSE132042](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE132042)
+
+- [github](https://github.com/czbiohub-sf/tabula-muris-senis)
+
+
+```{r}
+
+data_dir <- file.path(RESOURCES_DIR, "Tabula-Muris-Senis_Ageing-Atlas")
+
+# Load seurat object containing single cell pre-processed and annotated data, in the metadata folder
+srat <- readRDS( file.path(data_dir, "TabulaMurisSenis.rds"))
+
+# for further plotting convinience we already define the developmental stage as a factor
+srat$development_stage <- factor(srat$development_stage, levels = c("4-week-old stage",
+                                                                    "3-month-old stage",
+                                                                    "18-month-old stage",
+                                                                    "20-month-old stage and over"))
+
+# order the cell_type to plot the mono/macrophages first
+srat$cell_type <- factor(srat$cell_type, levels = c(
+  unique(srat$cell_type[grepl("Kupffer|Langerhans|microglial", srat$cell_type)]),
+  unique(srat$cell_type[grepl("macrophage", srat$cell_type)]),
+  unique(srat$cell_type[grepl("monocyte", srat$cell_type)]),
+  unique(srat$cell_type[grepl("myeloid|leukocyte", srat$cell_type)]),     unique(srat$cell_type[!grepl("macrophage|monocyte|Kupffer|Langerhans|microglial|myeloid|leukocyte", srat$cell_type)])))
+
+```
+
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+We load the `dds` object initialized in `00_DESeq_RNA-maturation_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+universe_rna <- rownames(dds)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+res <- list()
+moduleRegs <- list()
+var <- list()
+
+
+var$group <- c( "ctr")
+var$time <- c("24h", "3d")
+var$time_value <- c(1, 3)
+var$condition <- c(paste0(var$group, "_", var$time[2]), paste0(var$group, "_", var$time[1]))
+
+
+dds$condition <- relevel(dds$condition, ref = var$condition[2])
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$condition[2]))  
+
+res[[paste0(var$condition[1], "_vs_", var$ref)]]$time <- paste0(var$time_value[2], "_vs_", var$time_value[1])
+
+
+switch <- res[[paste0(var$condition[1], "_vs_", var$ref)]] %>%
+  as.data.table %>%
+  filter(is.finite(padj),
+         padj <  cfg$P_THRESH,
+         abs(log2FoldChange) > cfg$LFC_THRESH )
+
+DT::datatable(switch, extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')),
+              caption = c("Figure 1C"))
+
+```
+
+# Analysis
+
+## Cell cycle score
+
+To later assess how the switch can be linked to senescence and/or cell cycle, we calculate here once cell cycle score.
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+
+mmus_s = gorth(cc.genes.updated.2019$s.genes, source_organism = "hsapiens", target_organism = "mmusculus")$ortholog_ensg
+mmus_g2m = gorth(cc.genes.updated.2019$g2m.genes, source_organism = "hsapiens", target_organism = "mmusculus")$ortholog_ensg
+
+# A list of cell cycle markers, from Tirosh et al, 2015, is loaded with Seurat.  We can
+# segregate this list into markers of G2/M phase and markers of S phase
+srat <- CellCycleScoring(srat, s.features = mmus_s, g2m.features = mmus_g2m, set.ident = TRUE)
+
+```
+
+## Maturation module scores - 13 days versus 11 days resting post differentiation 
+
+The switch is defined as the DEG while comparing BMDM after _13 days post seeding versus 11 days_ in the _untreated_ condition.
+
+We calculated for each cell a module score based on the genes that are UP (`Switch.UP1`) or DOWN (`SWITCH.DOWN1`) upon the maturation process.
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+UP  <- switch$gene_id[switch$log2FoldChange>0]
+UP <- rownames(srat)[rownames(srat) %in% UP]
+UP <- list( "UP" = UP)
+srat <- AddModuleScore(srat, features = UP, name = "Switch.UP")
+
+
+DOWN  <- switch$gene_id[switch$log2FoldChange<0]
+DOWN <- rownames(srat)[rownames(srat) %in% DOWN]
+DOWN <- list( "DOWN" = DOWN)
+srat <- AddModuleScore(srat, features = DOWN, name = "Switch.DOWN")
+
+```
+
+
+
+## Figure 1D 
+
+### Maturation UP
+
+```{r Figure_1D_up, echo=TRUE, fig.height=6, fig.width=4, out.width='100%'}
+
+p <- SCpubr::do_FeaturePlot(
+  sample = srat,
+  reduction = "umap",
+  features = "Switch.UP1",
+  font.size = 25,
+  pt.size = 0.5,
+  order = TRUE,
+  raster = FALSE   # IMPORTANT
+)
+
+
+p_rast <- ggrastr::rasterise(
+  p,
+  layers = 1,   # rasterize the first (point) layer
+  dpi = 600
+)
+
+p_rast
+
+```
+
+_Please clic right / Magnify image_
+
+
+### Maturation DOWN
+
+```{r Fig_1d_down, echo=TRUE, fig.height=6, fig.width=4, out.width='100%'}
+p <- SCpubr::do_FeaturePlot(
+  sample = srat,
+  reduction = "umap",
+  features = "Switch.DOWN1",
+  font.size = 25,
+  pt.size = 0.5,
+  order = TRUE,
+  raster = FALSE   # IMPORTANT
+)
+
+
+
+p_rast <- ggrastr::rasterise(
+  p,
+  layers = 1,   # rasterize the first (point) layer
+  dpi = 600
+)
+
+p_rast
+
+
+```
+
+
+_Please clic right / Magnify image_
+
+
+## Figure 1E 
+
+We subset the `cell_type` that contain the following pattern `macrophage|monocyte|Kupffer|Langerhans|microglial`. 
+
+```{r  echo=TRUE, fig.height=6, fig.width=8, message=FALSE, warning=FALSE, out.width='100%'}
+s <- subset(srat, subset = cell_type %in% unique(srat$cell_type[grepl("macrophage|Macrophage|Kupffer|Langerhans|microglial", srat$cell_type)]))
+
+```
+
+We ended up with `r dim(s)[1]` macrophages from `r length(unique(s$tissue))` organs (`r unique(s$tissue)`) that are distributed as following across `cell_type`, `tissue` and `development_stage`.
+We checked here the potential correlation of the Up and Down scores in _macrophages_, and how is the switch correlated with the cell cycle.
+
+
+```{r  Figure_1E, echo=TRUE, fig.height=5, fig.width=8, out.width='100%', message = FALSE, warning=FALSE}
+
+for(d in unique(s$development_stage)){
+  tmp <- subset(s, subset = development_stage == d)
+  c <- cor.test(tmp$Switch.UP1, tmp$Switch.DOWN1,method = "spearman")
+  
+  df <- data.frame(
+  Switch.UP1 = tmp$Switch.UP1,
+  Switch.DOWN1 = tmp$Switch.DOWN1,
+  S.Score = tmp$S.Score,
+  G2M.Score = tmp$G2M.Score
+  ) %>%
+  tibble::rownames_to_column("barcode") 
+
+
+  p1 <- ggplot(df, aes(x = Switch.UP1, y = Switch.DOWN1, colour  = S.Score)) +
+  geom_point(aes(colour  = S.Score)) +
+  scale_colour_viridis_c(
+    option = "viridis",
+    direction = 1,
+    name = "S.Score"
+  ) +
+  geom_abline(intercept = 0.3, slope = 1, color="blue", 
+                 linetype="dashed", size=1.5) +
+  theme_minimal()
+
+  p2 <- ggplot(df, aes(x = Switch.UP1, y = Switch.DOWN1, colour = G2M.Score)) +
+  geom_point(aes(colour = G2M.Score)) +
+    
+scale_colour_viridis_c(
+    option = "viridis",
+    direction = 1,
+    name = "G2M.Score"
+  ) +
+
+  geom_abline(intercept = 0.3, slope = 1, color="blue", 
+                 linetype="dashed", size=1.5) +
+    
+  theme_minimal()
+
+  p <- p1 + p2 + plot_layout(ncol = 2, guides = "collect") 
+
+  print(p)
+
+}
+
+
+percent <- NULL
+
+for(d in unique(s$development_stage)){
+  tmp <- subset(s, subset = development_stage == d)
+  
+  if(dim(tmp)[2]>50) {
+
+  df <- data.frame(
+  Switch.UP1 = tmp$Switch.UP1,
+  Switch.DOWN1 = tmp$Switch.DOWN1
+  
+  ) %>%
+  tibble::rownames_to_column("barcode")%>% 
+    mutate(switch = case_when(
+    (Switch.DOWN1 < Switch.UP1 + 0.3) ~ 1,
+    .default = 0
+  )) %>%
+  summarise(percent = 100* mean(switch)) %>%
+    mutate(
+          stage = d)
+
+
+ percent <- percent %>%
+   rbind(df)
+  }
+  
+}
+
+
+percent$stage <- factor(percent$stage, levels = c("4-week-old stage",  "3-month-old stage" , "18-month-old stage", "20-month-old stage and over"))
+
+
+percent
+
+```
+
+For each macrophage, we assess the maturation (switch) status and summarize in one table the percentage of switch cell per `developmental_stage` and `tissue`.
+
+
+```{r Figure_1F, echo=TRUE, fig.height=8.5, fig.width=25, out.width='100%', error = TRUE, message=FALSE, warning=FALSE}
+
+
+percent <- NULL
+
+for(o in unique(s$tissue)){
+ss <- subset(s, subset = tissue == o & cell_type %in% unique(s$cell_type[grepl("macrophage|Kupffer|Langerhans|microglial", s$cell_type)]))
+
+  for(d in unique(ss$development_stage)){
+  tmp <- subset(ss, subset = development_stage == d)
+  
+  if(dim(tmp)[2]>50) {
+
+  df <- data.frame(
+  Switch.UP1 = tmp$Switch.UP1,
+  Switch.DOWN1 = tmp$Switch.DOWN1
+  
+  ) %>%
+  tibble::rownames_to_column("barcode")%>% 
+    mutate(switch = case_when(
+    (Switch.DOWN1 < Switch.UP1 + 0.3) ~ 1,
+    .default = 0
+  )) %>%
+  summarise(
+  percent = 100 * mean(switch),
+  n_cells = dplyr::n()
+) %>%
+mutate(
+  organ = o,
+  stage = d
+)
+
+
+ percent <- percent %>%
+   rbind(df)
+  }
+
+ 
+  }
+}
+
+
+percent$stage <- factor(percent$stage, levels = c("4-week-old stage",  "3-month-old stage" , "18-month-old stage", "20-month-old stage and over"))
+
+
+ggplot(percent, aes(
+  x = organ,
+  y = stage
+)) +
+  geom_point(
+    aes(
+      fill = percent,
+      size = n_cells
+    ),
+    shape = 21,        # filled circle with outline
+    colour = "black",
+    alpha = 0.9
+  ) +
+  scale_fill_viridis_c() +
+  scale_size_continuous(
+    name = "Number of cells",
+    range = c(6, 30)   # tune for your dataset
+  ) +
+  theme_bw() +
+  theme(
+    text = element_text(size = 30),
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5),
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    strip.text.y.left = element_text(angle = 0)
+  ) +
+  guides(
+    fill = guide_colourbar(title = "percentage of mature macrophage"),
+    size = guide_legend(title = "number of cells")
+  )
+
+```
+
+
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

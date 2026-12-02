@@ -1,0 +1,200 @@
+---
+title: "Mice long-term BMDM bulk ATAC-Seq"
+author: "Maud Plaschka"
+date: "`r Sys.Date()`"
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = FALSE,
+                      dev = c("png", "pdf"))
+
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+In this report, we are initializing the dds object for DESeq2 differential expression analysis of the ATAC-Seq. 
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+library(ggplot2)
+library(stringr)
+library(reshape2)
+library(Hmisc)
+library(DESeq2)
+library(ChIPseeker)
+library(GenomicFeatures)
+library(txdbmaker)
+library(pheatmap)
+library(base)
+library(DT)
+library(data.table)
+library(geneName)
+library(org.Mm.eg.db)
+library(AnnotationDbi)
+
+```
+
+## Inputs 
+
+### Reference genome
+
+We used a genome reference downloaded locally from iGenomes, GRCm38.
+This is the same used for the pre-processing steps running `nf-core/atac` and `nf-core/rna-seq` pipelines.
+
+```{r message=FALSE, warning=FALSE}
+path_to_ref <- GTF_MM10
+txdb <- GenomicFeatures::makeTxDbFromGFF(path_to_ref, format="gtf")
+
+```
+
+### ATAC-Seq Count matrix
+
+We use the output of `nf-core/atac` pipeline from `macs2 broad peak`: `consensus_peaks.mLb.clN.featureCounts.txt` 
+
+```{r message=FALSE, warning=FALSE}
+path <- dirname(COUNTS_ATAC)
+require_input(COUNTS_ATAC, "download the ATAC-seq count table of GEO series GSE335796, see data/README.md")
+
+# Load the consensus peaks
+df <- read.table(file.path(path, "consensus_peaks.mLb.clN.featureCounts.txt"), header = TRUE)
+
+
+head(df)
+
+# sample sinformation
+si <- data.frame(colnames(df)[grepl("sorted.bam", colnames(df))])
+colnames(si) <- c("tmp")
+rownames(si) <- si$tmp
+si$tmp <- gsub(".mLb.clN.sorted.bam", "", si$tmp)
+
+si$replicate <- sapply(si$tmp, FUN = function(x){
+                                    str_sub(x, -4, -1)
+                                      })   
+si$condition <- sapply(si$tmp, FUN = function(x){
+                                    str_sub(x, 6, -6)
+                                      })  
+si$time <- colsplit(si$condition, "_", names = c("time", "condition"))[,1]
+si$group <- gsub("24h_|3d_|5d_|7d_", "",si$condition)
+
+si <- si[,-1]
+
+si <- si[si$time %in% c("24h", "3d") & si$group == "untreated",]
+DT::datatable(si)
+
+df <- df[,c("Geneid", "Chr", "Start", "End", "Strand", "Length",rownames(si))]
+
+```
+
+## Output
+
+`dds` object is saved in `results` folder and named as the following `00_DESeq_ATAC-maturation_init.rds`
+
+```{r message=FALSE, warning=FALSE}
+out  <- file.path(RESULTS_DIR, '00_DESeq_ATAC-maturation_init.rds')
+
+
+```
+
+
+# DESeq object construction
+
+## Pre-processing of the count matrix
+
+We removed missing peaks or all the rows where not at least 1 samples has more than 50 reads.
+
+```{r message=FALSE, warning=FALSE}
+# remove missing peaks or all the rows where not at least 2 samples has more than 30 reads
+quantile(rowSums(df[,7:ncol(df)]))
+
+quantile(rowMeans(df[,7:ncol(df)]))
+
+# Which values in df are greater than 50?
+thresh <- df[,7:ncol(df)] > 50
+# we would like to keep genes that have at least 3 TRUES in each row of thresh
+keep <- rowSums(thresh) >= 1
+# Subset the rows of countdata to keep the more highly expressed genes
+df <- df[keep,]
+
+dim(df)
+
+# count matrix only
+counts <- df[,7:ncol(df)]
+rownames(counts) = paste0(df$Chr, '_', df$Start, '_', df$End, "_" ,df$Strand)
+
+quantile(rowSums(counts))
+
+quantile(rowMeans(counts))
+
+```
+We are now working with `r dim(df)[1]`  peaks.
+
+
+
+## Annotate genomic context
+
+Here we plot the genomic context of each peak.
+
+```{r message=FALSE, warning=FALSE}
+gr = makeGRangesFromDataFrame(df, keep.extra.columns=T)
+
+peakAnno = annotatePeak(gr, tssRegion=c(-3000, 3000), TxDb=txdb, annoDb = "org.Mm.eg.db")
+plotAnnoPie(peakAnno)
+
+dfPA = as.data.frame(peakAnno)
+rownames(dfPA) = paste0(dfPA$seqnames, '_', dfPA$start, '_', dfPA$end, '_', dfPA$strand)
+
+```
+
+## Data normalization (DESeq normalization)
+
+```{r message=FALSE, warning=FALSE}
+dds = DESeqDataSetFromMatrix(countData = counts, colData = si, design = ~ condition)
+
+dds <- DESeq(dds)
+
+#DESeq normalized counts cm
+cm = data.frame(counts(dds, normalized=TRUE))
+
+if(identical(rownames(mcols(dds)), rownames(dfPA)[rownames(dfPA) %in% rownames(mcols(dds))])){
+  mcols(dds)$ENSEMBL <- dfPA$geneId[rownames(dfPA) %in% rownames(mcols(dds))]
+  mcols(dds)$SYMBOL <- dfPA$SYMBOL[rownames(dfPA) %in% rownames(mcols(dds))]
+  mcols(dds)$GENENAME <- dfPA$GENENAME[rownames(dfPA) %in% rownames(mcols(dds))]
+  mcols(dds)$geneId <- dfPA$geneId[rownames(dfPA) %in% rownames(mcols(dds))]
+  mcols(dds)$distanceToTSS <- dfPA$distanceToTSS[rownames(dfPA) %in% rownames(mcols(dds))]
+
+}
+
+# Background for downstream enrichment analysis
+background <-  mcols(dds)$SYMBOL
+background_h <- mousegnameConverter( (mcols(dds)), "SYMBOL")
+background_h <-hgncConverter(background_h, colname = "SYMBOL")
+background_h <- background_h$SYMBOL
+
+saveRDS(dds, out)
+
+```
+
+
+# Sessio info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

@@ -1,0 +1,153 @@
+---
+title: "Mice long-term BMDM bulk RNA-Seq"
+author: "Maud Plaschka"
+date: '2025-05-13'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+In this report, we are initializing the dds object for DESeq2 differential expression analysis of the RNA-Seq data. 
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+library(DESeq2)
+library(SummarizedExperiment)
+library(edgeR)
+library(dplyr)
+library(DT)
+library(stringr)
+
+```
+
+
+## Input
+
+We start with the `nfcore_rnaseq`, `star_salmon` output `salmon.merged.gene_counts.rds`.
+
+```{r message=FALSE, warning=FALSE}
+# Read the data into R
+path <- COUNTS_RNA_MATURATION_IFN
+require_input(path, "download the count table of GEO series GSE335796, see data/README.md")
+
+```
+
+## Output
+
+`dds` object is saved in `results` folder and named as the following `00_DESeq_RNA-maturation_init.rds`
+
+```{r message=FALSE, warning=FALSE}
+out  <- file.path(RESULTS_DIR, '00_DESeq_RNA-maturation_init.rds')
+
+
+```
+
+
+# Differential expression analysis set-up
+
+## Samples selection
+
+We only keep here untreated samples for Figure 1. 
+
+See the table of remaining samples: 
+
+```{r message=FALSE, warning=FALSE}
+
+data <- readRDS(path)
+
+data <- data[,  grepl("ctr", colnames(data) )]
+
+seqdata <- assay(data, 'counts') 
+seqdata <- apply(seqdata, 2, as.numeric)
+seqdata <- as.matrix(seqdata)
+seqdata <- round(seqdata)
+
+rownames(seqdata) <- rownames(assay(data))
+
+# Read the sample information into R
+sample <- colData(data) %>%
+  as.data.frame() %>%
+  mutate(time = str_extract(names, "24h|3d|5d|7d"),
+         group = str_extract(names, "ctr"), 
+         BR = str_extract(names, "BR1|BR2|BR3|BR4")) %>%
+  mutate(condition = paste0(group, "_", time))
+
+
+DT::datatable(sample, extensions = 'Buttons', 
+               options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+## Low expressed genes filtering
+
+We filter low expressed genes on 2 steps:
+
+```{r message=FALSE, warning=FALSE}
+# Obtain CPMs
+myCPM <- cpm(seqdata)
+# Which values in myCPM are greater than 0.3?
+thresh <- myCPM > 0.3
+# we would like to keep genes that have at least 3 TRUES in each row of thresh
+keep1 <- rowSums(thresh) >= 3
+# Subset the rows of countdata to keep the more highly expressed genes
+counts.keep <- seqdata[keep1,]
+
+keep2 <- rowSums((counts.keep) > 10) >= 3
+counts.keep <- counts.keep[keep2,]
+
+```
+
+
+- using CPM, we kept genes that have with CPM > 0.3 in at least 3 replicates (=minimum number of replicates in a time condition): removing `r summary(keep1)["FALSE"]` genes
+
+- using rowSums removing genes with less than 3 replicates above an expression of 10: removing another `r summary(keep2)["FALSE"]` genes
+
+We thus work on `r summary(keep2)["TRUE"]` transcripts.
+
+
+## Run DESeq
+
+```{r echo=TRUE}
+# init DESeq object
+dds <- DESeqDataSetFromMatrix(countData = counts.keep,
+                              colData = sample[rownames(sample) %in% colnames(counts.keep),],
+                              design = ~ condition)
+
+# It is absolutely critical that the columns of the count matrix and the rows of the column data (information about samples) are in the same order. DESeq2 will not make guesses as to which column of the count matrix belongs to which row of the column data, these must be provided to DESeq2 already in consistent order.
+# all(rownames(colData(dds)) == colnames(dds))
+
+mcols(dds) <- data@elementMetadata[data@elementMetadata$gene_id %in% rownames(dds),]
+# run DESeq
+dds <- DESeq(dds)
+
+saveRDS(dds, out)
+
+
+```
+
+
+```{r echo=TRUE}
+sessionInfo()
+
+```

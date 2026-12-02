@@ -1,0 +1,1840 @@
+---
+title: "Figure 5B-F, Extended Data Fig. 3b-c - poly(I:C) and LPS responses in immature and mature BMDMs"
+author: "Maud Plaschka and Florian Halbritter"
+date: '`r format(Sys.time(), "%B %d, %Y %H:%M:%S %Z")`'
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = TRUE,
+                      dev = c("png", "pdf"))
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+
+# Configuration set-up
+
+## Libraries
+
+```{r message=FALSE, warning=FALSE}
+
+library(DESeq2)
+library(ggVennDiagram)
+library(pheatmap)
+library(ggplot2)
+library(msigdbr)
+library(clusterProfiler)  # only for enrichment
+library(enrichplot)       # to visualize enrichment
+library(data.table)
+library(stringr)
+library(purrr)
+library(forcats)
+library(readr)
+library(tidyverse)
+library(GSVA)
+library(biomaRt)
+library(ggvenn)
+library(geneName)
+library(edgeR)
+library(gridExtra)
+library(enrichplot)
+library(patchwork)
+```
+
+## Variables
+
+```{r message=FALSE, warning=FALSE}
+
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5) #log2(2)
+
+cfg$HEATMAPS_DIST_METH <- "euclidean" 
+cfg$HEATMAPS_CLUST_METH <- "ward.D2"
+
+cfg$percentile <- c(0.1, 0.9)
+
+cfg$HEATMAP_COLORS_BlueOrange <- c("#01665e","#80cdc1", "#c7eae5","#f7f7f7", "#fed976","#feb24c","#fd8d3c")
+cfg$col.logFC <- colorRampPalette(c("#ffffe5", "#fec44f", "#993404"))(100)
+
+cfg$col.time <- c("d10" = "#ffffcc",  # light yellow
+                  "d13"  = "#a1dab4")  
+
+cfg$col.group <- c("LPS" = "#8c6bb1",
+               "untreated" = "#fed976",
+               "polyIC" = "#e7298a")
+
+```
+
+## Functions
+
+### Differential expression analysis
+
+The function `run_DE` performs differential expression analysis using the `DESeq2` functions.
+It takes as input:
+
+- a dds object `dds`
+- a contrast `contrast_vector` under the format c(`variable name`, `variable 1`, `variable ref`)
+
+_Attention please, the dds object must be leveled accordingly to the analysis required._
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+dds <- nbinomWaldTest(dds)
+
+res_DE <- results(dds, contrast = contrast_vector)  
+res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+
+res_DE$gene_name <- mcols(dds)$gene_name
+res_DE$gene_id <- mcols(dds)$gene_id
+
+return(res_DE)
+}
+
+```
+
+### helpers for OVA and ranked enrichment analysis
+
+```{r echo=TRUE, fig.height=6, fig.width=40, message=FALSE, warning=FALSE, out.width='100%'}
+
+# =============================================================
+# FUNCTIONS — ENRICHMENT + GSEA WORKFLOW
+# =============================================================
+
+
+# =============================================================
+# 1) TERM2GENE DEFINITIONS (reference gene sets)
+# =============================================================
+# These define pathway collections used for enrichment.
+# Format required by clusterProfiler: (term ID, gene symbol)
+
+t2g_H <- msigdbr(species = "mouse", category = "H") %>%
+  dplyr::distinct(gs_name, gene_symbol)
+
+t2g_GO <- msigdbr(species = "mouse", category = "C5", subcategory = "BP") %>%
+  dplyr::distinct(gs_name, gene_symbol)
+
+t2g_KEGG <- msigdbr(species = "mouse", category = "C2", subcategory = "CP:KEGG_LEGACY") %>%
+  dplyr::distinct(gs_name, gene_symbol)
+
+
+# =============================================================
+# 2) ENRICHR GENE SET DOWNLOADER
+# =============================================================
+# Downloads gene sets directly from Enrichr
+# Important: genes start from column 3 → x[3:length(x)]
+
+get_enrichr_geneset <- function(db) {
+  
+  url <- paste0(
+    "https://maayanlab.cloud/Enrichr/geneSetLibrary?mode=text&libraryName=",
+    db
+  )
+  
+  lines  <- readLines(url)
+  parsed <- strsplit(lines, "\t")
+  
+  res <- lapply(parsed, function(x) {
+    
+    if (length(x) < 3) return(NULL)
+    
+    genes <- x[3:length(x)]   # ✅ correct parsing
+    
+    data.frame(
+      gs_name = rep(x[1], length(genes)),
+      gene_symbol = trimws(genes),
+      stringsAsFactors = FALSE
+    )
+  })
+  
+  dplyr::bind_rows(res)
+}
+
+# Load Enrichr datasets 
+chea_t2g <- get_enrichr_geneset("ChEA_2022") 
+
+encode_t2g <- get_enrichr_geneset("ENCODE_Histone_Modifications_2015")
+
+
+# =============================================================
+# 3) HELPER: FORMAT ENRICHMENT OUTPUT FOR TABLES
+# =============================================================
+# Extracts plot$data and annotates it for downstream comparison
+
+add_enrichment <- function(plot_obj, set_name, comp_label) {
+  
+  if (is.null(plot_obj) || is.null(plot_obj$data)) return(NULL)
+  if (nrow(plot_obj$data) == 0) return(NULL)
+  
+  tmp <- plot_obj$data
+  
+  # Order pathways by statistical significance (more meaningful than count)
+  tmp$ID <- factor(tmp$ID, levels = tmp$ID[order(tmp$p.adjust)])
+  
+  tmp$set  <- set_name
+  tmp$comp <- comp_label
+  
+  return(tmp)
+}
+
+
+# =============================================================
+# 4) HELPER: CREATE RANKED GENE LIST FOR GSEA
+# =============================================================
+# Input: DESeq results
+# Output: named numeric vector (required for GSEA)
+
+make_rank <- function(res, universe) {
+  
+  res %>%
+    dplyr::filter(gene_name %in% universe) %>%
+    dplyr::distinct(gene_name, .keep_all = TRUE) %>%
+    dplyr::select(gene_name, log2FoldChange) %>%
+    (\(x) setNames(x$log2FoldChange, x$gene_name))() %>%
+    sort(decreasing = TRUE)
+}
+
+
+# =============================================================
+# 5) CORE FUNCTION: RUN GSEA FOR TWO TIMEPOINTS
+# =============================================================
+# Performs GSEA independently for d10 and d13, then merges results
+
+run_gsea_dyn <- function(gene_ranks_d10,
+                         gene_ranks_d13,
+                         term2gene,
+                         collection_name) {
+  
+  # ---- run GSEA per timepoint ----
+  gsea_d10 <- GSEA(
+    geneList   = gene_ranks_d10,
+    TERM2GENE  = term2gene,
+    minGSSize  = 10,
+    maxGSSize  = 500,
+    eps        = 0
+  )
+  
+  gsea_d13 <- GSEA(
+    geneList   = gene_ranks_d13,
+    TERM2GENE  = term2gene,
+    minGSSize  = 10,
+    maxGSSize  = 500,
+    eps        = 0
+  )
+  
+  # ---- combine results ----
+  gsea_dyn <- dplyr::bind_rows(
+    gsea_d10@result %>% dplyr::mutate(time = "d10"),
+    gsea_d13@result %>% dplyr::mutate(time = "d13")
+  ) %>%
+    dplyr::select(Description, time, NES, p.adjust, setSize) %>%
+    tidyr::complete(
+      Description, time,
+      fill = list(NES = 0, p.adjust = 1, setSize = NA)
+    ) %>%
+    dplyr::mutate(
+      sig = p.adjust < 0.05,
+      set = collection_name
+    )
+  
+  return(gsea_dyn)
+}
+
+
+run_gsea_dyn_objects <- function(gene_ranks_d10,
+                                gene_ranks_d13,
+                                term2gene) {
+  
+  gsea_d10 <- GSEA(
+    geneList = gene_ranks_d10,
+    TERM2GENE = term2gene,
+    minGSSize = 10,
+    maxGSSize = 500,
+    eps = 0
+  )
+  
+  gsea_d13 <- GSEA(
+    geneList = gene_ranks_d13,
+    TERM2GENE = term2gene,
+    minGSSize = 10,
+    maxGSSize = 500,
+    eps = 0
+  )
+  
+  return(list(d10 = gsea_d10, d13 = gsea_d13))
+}
+
+```
+
+### Compute Jaccard index
+
+
+```{r, fig.height=6, fig.width=6}
+
+compute_jaccard <- function(A, B) {
+  mat <- matrix(0, 
+                nrow = length(A), 
+                ncol = length(B),
+                dimnames = list(names(A), names(B)))
+
+  for (i in seq_along(A)) {
+    for (j in seq_along(B)) {
+      inter <- length(intersect(A[[i]], B[[j]]))
+      uni   <- length(union(A[[i]], B[[j]]))
+      mat[i, j] <- ifelse(uni > 0, inter / uni, 0)
+    }
+  }
+  return(mat)
+}
+
+```
+
+## Input
+
+We load the `dds` object initialized in `00_DESeq_RNA-polyIC-LPS_init.Rmd`, containing the BAFi experiment SMART-Seq data.
+
+```{r echo=TRUE}
+
+input <- file.path(RESULTS_DIR, '00_DESeq_poly-LPS-init.rds')
+
+dds <- readRDS(input)
+counts.keep <-  counts(dds, normalized = FALSE)
+
+```
+
+# Analysis
+
+## Principal Component Analysis
+
+```{r fig.height=4, fig.width=5, include=FALSE, out.width='100%'}
+
+dgeObj <- DGEList(counts.keep)
+
+# Normalisation (important for PCA)
+dgeObj <- calcNormFactors(dgeObj)
+
+# log2 CPM with prior count
+logCPM <- cpm(dgeObj, log = TRUE, prior.count = 1)
+
+# PCA (samples = columns → transpose)
+pca <- prcomp(t(logCPM), center = TRUE, scale. = FALSE)
+
+pca_df <- data.frame(
+  Sample = colData(dds)$BR,
+  Dim1   = pca$x[, 1],   # PC1
+  Dim2   = pca$x[, 2],   # PC2
+  Dim3   = pca$x[, 3],   # PC3
+  Dim4   = pca$x[, 4],   # PC4
+  Group  = as.factor(colData(dds)$group),
+  Shape  = as.factor(colData(dds)$time)
+)
+
+var_exp <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)), 1)
+
+var_exp
+
+```
+
+For each of the PC, the % variation explained is (in order PC1, PC2, etc.) `r var_exp`. 
+
+```{r Fig_4j_pca, fig.height=3, fig.width=4, out.width='100%'}
+
+
+
+# Let's add a legend to the plot so we know which colours correspond to which cell type
+toplot <- pca_df %>%
+  mutate(
+    EllipseGroup = case_when(
+      Shape == "24h" ~ "24h",
+      Shape %in% c("3d", "5d", "7d") ~ "3–7d"
+    )
+  )
+
+# ---------------------------- Dim 1/2 -------------------------------------------
+ggplot(toplot, aes(Dim1, Dim2)) +
+
+  geom_point(
+    aes(colour = Group, shape = Shape),
+    size = 3
+  ) +
+
+  scale_colour_manual(values = cfg$col.group) +
+  scale_fill_manual(values = cfg$col.group) +
+
+  scale_linetype_manual(
+    values = c("24h" = "dashed", "3–7d" = "solid")
+  ) +
+  xlab(paste0("PCA1 \n", var_exp[1], " % variance")) +
+  ylab(paste0("PCA2 \n", var_exp[2], " % variance")) +
+
+  theme_minimal()
+
+
+```
+
+
+# Analysis PolyIC versus untreated
+
+
+## day 10
+
+```{r message=FALSE, warning=FALSE}
+var <- list()
+res <- list()
+moduleRegs <- list()
+var$treatment <- c("polyIC" ,"untreated")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d10")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+contrast_name
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+
+
+
+
+
+## day 13
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d13")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+contrast_name
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+## Combined list of DEG for both timepoints
+
+```{r message=FALSE, warning=FALSE}
+
+combined_poly <- dplyr::bind_rows(moduleRegs[grepl("polyIC", names(moduleRegs))]) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(unique(time), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),            # take sign of most extreme value
+    rownames = first(rownames),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  ) %>%
+  mutate(cluster = case_when(
+    timepoint == "d10" & log2FoldChange > 0 ~ "Poly_i",
+    timepoint == "d10" & log2FoldChange < 0 ~ "Poly_ii",
+    
+    timepoint == "d10, d13" & log2FoldChange > 0 ~ "Poly_iii",
+    timepoint == "d10, d13" & log2FoldChange < 0 ~ "Poly_iv",
+    timepoint == "d13, d10" & log2FoldChange > 0 ~ "Poly_iii",
+    timepoint == "d13, d10" & log2FoldChange < 0 ~ "Poly_iv",
+    
+    timepoint == "d13" & log2FoldChange > 0 ~ "Poly_v",
+    timepoint == "d13" & log2FoldChange < 0 ~ "Poly_vi",
+  ))
+
+DT::datatable(as.data.table(combined_poly), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+polyIC_sets <- combined_poly %>%
+  dplyr::select(gene_name, cluster)
+
+dir.create(file.path(RESULTS_DIR, "gene-sets"), showWarnings = FALSE, recursive = TRUE)
+readr::write_csv(polyIC_sets, file.path(RESULTS_DIR, "gene-sets", "polyIC_sets.csv"))  # used by Figure_ED3D
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows(moduleRegs[grepl("poly", names(moduleRegs))]) %>%
+  dplyr::select(gene_id, time, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = time,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+DT::datatable(as.data.table(logFC), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+# we order the genes based on the logFC at day 10 --> day 13
+
+logFC_ordered <- logFC %>%
+  mutate(
+    tier = dplyr::case_when(
+      !is.na(`d10`) & is.na(`d13`)  ~ 1,
+      !is.na(`d10`) & !is.na(`d13`)  ~ 2,
+      !is.na(`d13`) & is.na(`d10`) ~ 3,
+      TRUE ~ 3
+    ),
+    # use this for descending sorting later
+    sort_value = dplyr::case_when(
+      tier == 1 ~ `d10`,
+      tier == 2 ~ `d10`,
+      tier == 3 ~ `d13`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  arrange(tier, desc(sort_value)) %>%
+  dplyr::select(-tier, -sort_value)
+
+DT::datatable(as.data.table(logFC_ordered), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+polyIC_d13 <- moduleRegs[["polyIC_d13_vs_untreated_d13"]][abs(moduleRegs[["polyIC_d13_vs_untreated_d13"]]$log2FoldChange)>cfg$LFC_THRESH & 
+                                                              moduleRegs[["polyIC_d13_vs_untreated_d13"]]$padj < cfg$P_THRESH , ]
+
+polyIC_d10 <- moduleRegs[["polyIC_d10_vs_untreated_d10"]][abs(moduleRegs[["polyIC_d10_vs_untreated_d10"]]$log2FoldChange)>cfg$LFC_THRESH & 
+                                                              moduleRegs[["polyIC_d10_vs_untreated_d10"]]$padj < cfg$P_THRESH , ]
+
+```
+
+## heatmap
+
+```{r Supplementary_Figure_3B, echo=TRUE, fig.height=25, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl(var$treatment[2], rownames(colData(dds)))],
+  rownames(colData(dds))[grepl(var$treatment[1], rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "group")])
+df_col$group <- factor(df_col$group, levels = c("untreated", "polyIC"))
+df_col <- df_col[order(df_col$group, df_col$time),]
+
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order, rownames(df_col)] + 1)
+
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined_poly %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c(
+  "Tlr2", "Tlr6", "Myd88", "Ticam1", "Ticam2",
+  "Nfkb1", "Rela", "Relb",
+  "Il1a", "Il1b", "Il6", "Tnf", "Il12a", "Il12b", "Il23a",
+  
+  "Ifih1", "Ddx58", "Dhx58", "Tlr7", "Tlr8", "Tlr9",
+  "Stat1", "Stat2", "Jak2", "Tyk2",
+  "Mx1", "Mx2",
+  "Oas1", "Oas2", "Oas3",
+  "Ifit1", "Ifit2", "Ifit3",
+  "Rsad2", "Isg15", "Apobec3", "Zbp1",
+  
+  
+ # Glycolytic & biosynthetic enzymes
+  "Hk1", "Pfkp", "Pgk1", "Ldha", "Acss2", "Mat2a",
+
+  # Mitochondrial & oxidative stress regulators
+  "Sod2", "Ndufs4", "Cox5a", "Cox18", "Mthfd2",
+
+  # Translational machinery
+  "Eif2s1", "Eif6", "Mrpl3", "Mrpl46",
+
+  # Stress-response & proteostasis
+  "Atf4", "Ddit4l", "Hspa8", "Dnajb1", "Dnajb11",
+
+  # Survival / cell‑death regulators
+  "Birc3", "Bcl2l1", "Mcl1", "Ripk3", "Casp7",
+
+  # NF‑κB pathway & inflammatory reinforcement
+  "Nfkbia", "Nfkbie", "Traf1", "Traf2", "Mapkapk2", "Bcl3", "Jun",
+
+  # Effector cytokines / chemokines
+  "Tnf", "Il33", "Cxcl2",
+
+  # Antigen processing
+  "Erap1"
+
+
+)
+
+
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 20,
+  cellheight = 0.2,
+  fontsize_row = 6,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 18,
+  main = paste0("PolyIC vs untreated", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+    annotation_colors = list(time = cfg$col.time,
+                             group = cfg$col.group)
+
+)
+
+
+
+
+
+
+```
+
+
+
+# Analysis LPS versus untreated
+
+
+## day 10
+
+```{r message=FALSE, warning=FALSE}
+
+res <- list()
+var <- list()
+var$treatment <- c("LPS" ,"untreated")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d10")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+contrast_name
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+
+
+
+
+
+## day 13
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d13")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+contrast_name
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+## Combined list of DEG for both timepoints
+
+```{r message=FALSE, warning=FALSE}
+
+combined_LPS <- dplyr::bind_rows(moduleRegs[grepl("LPS", names(moduleRegs))]) %>%
+  group_by(gene_id) %>%
+  summarise(
+    timepoint = paste(unique(time), collapse = ", "),
+    log2FoldChange = sign(first(log2FoldChange)),            # take sign of most extreme value
+    rownames = first(rownames),
+    gene_name = first(gene_name),
+    .groups = "drop"
+  )%>%
+  mutate(cluster = case_when(
+    timepoint == "d10" & log2FoldChange > 0 ~ "LPS_i",
+    timepoint == "d10" & log2FoldChange < 0 ~ "LPS_ii",
+    
+    timepoint == "d10, d13" & log2FoldChange > 0 ~ "LPS_iii",
+    timepoint == "d10, d13" & log2FoldChange < 0 ~ "LPS_iv",
+    timepoint == "d13, d10" & log2FoldChange > 0 ~ "LPS_iii",
+    timepoint == "d13, d10" & log2FoldChange < 0 ~ "LPS_iv",
+    
+    timepoint == "d13" & log2FoldChange > 0 ~ "LPS_v",
+    timepoint == "d13" & log2FoldChange < 0 ~ "LPS_vi"
+  ))
+
+DT::datatable(as.data.table(combined_LPS), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+LPS_sets <- combined_LPS %>%
+  dplyr::select(gene_name, cluster)
+
+dir.create(file.path(RESULTS_DIR, "gene-sets"), showWarnings = FALSE, recursive = TRUE)
+readr::write_csv(LPS_sets, file.path(RESULTS_DIR, "gene-sets", "LPS_sets.csv"))  # used by Figure_ED3D
+
+## list of genes to look at = unique(combined$gene_id)
+# extract all logfoldchange
+
+logFC <- dplyr::bind_rows(moduleRegs[grepl("LPS", names(moduleRegs))]) %>%
+  dplyr::select(gene_id, time, log2FoldChange) %>%   # keep only what you need
+  tidyr::pivot_wider(
+    names_from = time,          # new column names will be the time points
+    values_from = log2FoldChange  # fill those columns with log2FoldChange
+  )
+
+DT::datatable(as.data.table(logFC), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+# we order the genes based on the logFC at day 10 --> day 13
+logFC_ordered <- logFC %>%
+  mutate(
+    tier = dplyr::case_when(
+      !is.na(`d10`) & is.na(`d13`)  ~ 1,
+      !is.na(`d10`) & !is.na(`d13`)  ~ 2,
+      !is.na(`d13`) & is.na(`d10`) ~ 3,
+      TRUE ~ 3
+    ),
+    # use this for descending sorting later
+    sort_value = dplyr::case_when(
+      tier == 1 ~ `d10`,
+      tier == 2 ~ `d10`,
+      tier == 3 ~ `d13`,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  arrange(tier, desc(sort_value)) %>%
+  dplyr::select(-tier, -sort_value)
+
+DT::datatable(as.data.table(logFC_ordered), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+LPS_d13 <- moduleRegs[["LPS_d13_vs_untreated_d13"]][abs(moduleRegs[["LPS_d13_vs_untreated_d13"]]$log2FoldChange)>cfg$LFC_THRESH & 
+                                                              moduleRegs[["LPS_d13_vs_untreated_d13"]]$padj < cfg$P_THRESH , ]
+
+LPS_d10 <- moduleRegs[["LPS_d10_vs_untreated_d10"]][abs(moduleRegs[["LPS_d10_vs_untreated_d10"]]$log2FoldChange)>cfg$LFC_THRESH & 
+                                                              moduleRegs[["LPS_d10_vs_untreated_d10"]]$padj < cfg$P_THRESH , ]
+
+
+```
+
+## heatmap
+
+```{r Sup_fig_3c, echo=TRUE, fig.height=25, fig.width=12, message=FALSE, warning=FALSE, out.width='100%'}
+# Ensure that the genes appear in the same order as in `combined`
+genes_in_order <- logFC_ordered$gene_id
+cluster_rows = FALSE
+
+# Select and order samples (as before)
+sample_selec <- c(
+  rownames(colData(dds))[grepl(var$treatment[2], rownames(colData(dds)))],
+  rownames(colData(dds))[grepl(var$treatment[1], rownames(colData(dds)))]
+)
+
+df_col <- as.data.frame(colData(dds)[sample_selec, c("time", "group")])
+df_col$group <- factor(df_col$group, levels = c("untreated", "LPS"))
+df_col <- df_col[order(df_col$group, df_col$time),]
+
+# Select and order expression data by `combined`
+toplot <- log2(counts.keep[genes_in_order, rownames(df_col)] + 1)
+
+# --- Percentile thresholding ---
+q <- apply(toplot, 1, function(x) {
+  quantile(x, probs = c(cfg$percentile[1], cfg$percentile[2]))
+})
+
+for (i in seq_len(nrow(toplot))) {
+  toplot[i, ] <- sapply(toplot[i, ], function(x) {
+    if (x < q[1, i]) x <- q[1, i]
+    if (x > q[2, i]) x <- q[2, i]
+    x
+  })
+}
+
+# --- Gene symbols ---
+gene_symbols <- combined_LPS %>%
+  dplyr::select(gene_name, gene_id) %>%
+  dplyr::distinct(gene_id, gene_name) %>%
+  filter(gene_id %in% rownames(toplot))
+
+# Optional: match the order again to make labels correspond
+gene_symbols <- gene_symbols[match(rownames(toplot), gene_symbols$gene_id), ]
+
+# Genes to label
+genes_to_label <- c(
+  "Tlr2", "Tlr6", "Myd88", "Ticam1", "Ticam2",
+  "Nfkb1", "Rela", "Relb",
+  "Il1a", "Il1b", "Il6", "Tnf", "Il12a", "Il12b", "Il23a",
+  
+  "Ifih1", "Ddx58", "Dhx58", "Tlr7", "Tlr8", "Tlr9",
+  "Stat1", "Stat2", "Jak2", "Tyk2",
+  "Mx1", "Mx2",
+  "Oas1", "Oas2", "Oas3",
+  "Ifit1", "Ifit2", "Ifit3",
+  "Rsad2", "Isg15", "Apobec3", "Zbp1",
+  
+  
+ # Glycolytic & biosynthetic enzymes
+  "Hk1", "Pfkp", "Pgk1", "Ldha", "Acss2", "Mat2a",
+
+  # Mitochondrial & oxidative stress regulators
+  "Sod2", "Ndufs4", "Cox5a", "Cox18", "Mthfd2",
+
+  # Translational machinery
+  "Eif2s1", "Eif6", "Mrpl3", "Mrpl46",
+
+  # Stress-response & proteostasis
+  "Atf4", "Ddit4l", "Hspa8", "Dnajb1", "Dnajb11",
+
+  # Survival / cell‑death regulators
+  "Birc3", "Bcl2l1", "Mcl1", "Ripk3", "Casp7",
+
+  # NF‑κB pathway & inflammatory reinforcement
+  "Nfkbia", "Nfkbie", "Traf1", "Traf2", "Mapkapk2", "Bcl3", "Jun",
+
+  # Effector cytokines / chemokines
+  "Tnf", "Il33", "Cxcl2",
+
+  # Antigen processing
+  "Erap1"
+
+
+)
+
+
+labels_row <- ifelse(gene_symbols$gene_name %in% genes_to_label,
+                     gene_symbols$gene_name, "")
+
+# --- Plot heatmap ---
+ pheatmap::pheatmap(
+  toplot,
+  show_rownames = TRUE,
+  labels_row = labels_row,
+  show_colnames = FALSE,
+  clustering_distance_rows = cfg$HEATMAPS_DIST_METH,
+  clustering_method = cfg$HEATMAPS_CLUST_METH,
+  cutree_cols = 1,
+  scale = "row",
+  annotation_col = df_col,
+  cluster_cols = FALSE,
+  cluster_rows = FALSE,
+  cellwidth = 20,
+  cellheight = 0.2,
+  fontsize_row = 6,
+  treeheight_row = 0,
+  display_numbers = FALSE,
+  col = cfg$HEATMAP_COLORS_BlueOrange,
+  fontsize = 18,
+  main = paste0("LPS vs untreated", "\n( n = ", nrow(toplot), " )"),
+  border_color = NA,
+    annotation_colors = list(time = cfg$col.time,
+                             group = cfg$col.group)
+
+)
+
+```
+
+
+
+# Analysis PolyIC versus LPS
+
+
+## day 10
+
+```{r message=FALSE, warning=FALSE}
+var <- list()
+res <- list()
+var$treatment <- c("polyIC" ,"LPS")
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d10")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+
+contrast_name
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+
+
+
+
+
+## day 13
+
+```{r message=FALSE, warning=FALSE}
+
+var$time <- c("d13")
+var$condition <- c(paste0(var$treatment[1], "_", var$time), paste0(var$treatment[2], "_", var$time))
+
+var$ref <- var$condition[2]
+contrast_name <- paste0(var$condition[1], "_vs_", var$ref)
+contrast_name
+```
+
+```{r message=FALSE, warning=FALSE}
+
+dds$condition <- relevel(dds$condition, ref = var$ref)
+
+res[[contrast_name]] <- run_DE(dds, contrast_vector = c("condition", var$condition[1], var$ref))  
+
+res[[contrast_name]]$time <- var$time
+
+DT::datatable(as.data.table(res[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+We filter the results as the following :
+
+- padj < `r cfg$P_TRHESH`
+- |log2foldchange| > `r cfg$LFC_THRESH`
+
+
+```{r message=FALSE, warning=FALSE}
+
+moduleRegs[[contrast_name]] <- res[[contrast_name]] %>%
+  tibble::as_tibble(rownames = "rownames") %>%
+  filter(
+    is.finite(padj),
+    padj < cfg$P_THRESH,
+    abs(log2FoldChange) > cfg$LFC_THRESH
+  ) 
+
+
+DT::datatable(as.data.table(moduleRegs[[contrast_name]]), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+```
+
+
+
+## ranked enrichment analysis (ranked)
+
+```{r, fig.height=10, fig.width=16, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+
+universe_genes <- mcols(dds)$gene_name
+
+gene_ranks_d10 <- make_rank(
+  moduleRegs[["polyIC_d10_vs_LPS_d10"]],
+  universe_genes
+)
+
+gene_ranks_d13 <- make_rank(
+  moduleRegs[["polyIC_d13_vs_LPS_d13"]],
+  universe_genes
+)
+
+# =============================================================
+# 6) RUN GSEA FOR ALL COLLECTIONS
+# =============================================================
+# Combine Hallmark, GO, and KEGG into a single table
+
+gsea_all <- dplyr::bind_rows(
+  run_gsea_dyn(gene_ranks_d10, gene_ranks_d13, t2g_H,    "Hallmark"),
+  run_gsea_dyn(gene_ranks_d10, gene_ranks_d13, t2g_GO,   "GO:BP"),
+  run_gsea_dyn(gene_ranks_d10, gene_ranks_d13, t2g_KEGG, "KEGG")
+)
+
+DT::datatable(as.data.table(gsea_all), extensions = 'Buttons', 
+              options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+
+
+```
+
+### response to dsRNA
+
+
+```{r, fig.height=5, fig.width=4, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+gs_id <- "GOBP_RESPONSE_TO_DSRNA"
+df_10 <- NULL
+df_13 <- NULL
+
+gsea_GO_obj <- run_gsea_dyn_objects(
+  gene_ranks_d10,
+  gene_ranks_d13,
+  t2g_GO
+)
+df_d10 <- enrichplot:::gsInfo(gsea_GO_obj$d10, geneSetID = gs_id) %>%
+  mutate(time = "d10")
+
+df_d13 <- enrichplot:::gsInfo(gsea_GO_obj$d13, geneSetID = gs_id) %>%
+  mutate(time = "d13")
+
+
+df_all <- bind_rows(df_d10, df_d13)
+
+df_all <- df_all |>
+  mutate(
+    sig = case_when(
+      time == "d13" ~ TRUE,
+      time == "d10" ~ FALSE
+    )
+  )
+
+p_es <- ggplot(df_all, aes(x = x)) +
+
+  ## ES curves
+  geom_line(
+    aes(
+      y = runningScore,
+      color = time,
+      linetype = sig
+    ),
+    linewidth = 1.1
+  ) +
+
+  ## zero line
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+
+  ## barcode (gene hits)
+  geom_linerange(
+    data = filter(df_all, position == 1),
+    aes(
+      ymin = -0.05,
+      ymax = -0.01,
+      color = time
+    ),
+    alpha = 0.6
+  ) +
+
+  scale_color_manual(
+    values = cfg$col.time,
+    name = "Time"
+  ) +
+
+  scale_linetype_manual(
+    values = c(
+      "TRUE"  = "solid",   # significant (d13)
+      "FALSE" = "dashed"   # not significant (d10)
+    ),
+    name = "Significance",
+    labels = c("FDR ≥ 0.05", "FDR < 0.05")
+  ) +
+
+  labs(
+    y = "Running enrichment score (ES)",
+    x = NULL,
+    title = gs_id
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+df_rank <- df_d13 |>
+  distinct(x, geneList)
+
+p_rank <- ggplot(df_rank, aes(x = x, y = geneList)) +
+  geom_line(color = "grey40") +
+  geom_hline(yintercept = 0, color = "grey70") +
+  labs(
+    x = "Ranked genes",
+    y = "log2FC"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+p_es / p_rank +
+  plot_layout(heights = c(3, 1))
+
+gsea_GO_obj$d13@result[gsea_GO_obj$d13@result$Description == gs_id,]
+#gsea_GO$d10@result[gsea_GO$d10@result$Description == gs_id,]
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### response to bacterial infection
+
+
+```{r, fig.height=5, fig.width=4, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+gs_id <- "GOBP_RESPONSE_TO_MOLECULE_OF_BACTERIAL_ORIGIN"
+df_10 <- NULL
+df_13 <- NULL
+df_d10 <- enrichplot:::gsInfo(gsea_GO_obj$d10, geneSetID = gs_id) %>%
+  mutate(time = "d10")
+
+df_d13 <- enrichplot:::gsInfo(gsea_GO_obj$d13, geneSetID = gs_id) %>%
+  mutate(time = "d13")
+df_all <- bind_rows(df_d10, df_d13)
+
+df_all <- df_all |>
+  mutate(
+    sig = case_when(
+      time == "d13" ~ TRUE,
+      time == "d10" ~ FALSE
+    )
+  )
+
+p_es <- ggplot(df_all, aes(x = x)) +
+
+  ## ES curves
+  geom_line(
+    aes(
+      y = runningScore,
+      color = time    ),
+    linewidth = 1.1
+  ) +
+
+  ## zero line
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+
+  ## barcode (gene hits)
+  geom_linerange(
+    data = filter(df_all, position == 1),
+    aes(
+      ymin = -0.05,
+      ymax = -0.01,
+      color = time
+    ),
+    alpha = 0.6
+  ) +
+
+  scale_color_manual(
+    values = cfg$col.time,
+    name = "Time"
+  ) +
+
+  labs(
+    y = "Running enrichment score (ES)",
+    x = NULL,
+    title = gs_id
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+df_rank <- df_d13 |>
+  distinct(x, geneList)
+
+p_rank <- ggplot(df_rank, aes(x = x, y = geneList)) +
+  geom_line(color = "grey40") +
+  geom_hline(yintercept = 0, color = "grey70") +
+  labs(
+    x = "Ranked genes",
+    y = "log2FC"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+p_es / p_rank +
+  plot_layout(heights = c(3, 1))
+
+gsea_GO_obj$d10@result[gsea_GO_obj$d10@result$Description == gs_id,]
+gsea_GO_obj$d13@result[gsea_GO_obj$d13@result$Description == gs_id,]
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+### GOBP_RESPONSE_TO_TYPE_I_INTERFERON
+
+
+```{r, fig.height=5, fig.width=4, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+gs_id <- "GOBP_RESPONSE_TO_TYPE_I_INTERFERON"
+df_10 <- NULL
+df_13 <- NULL
+df_d10 <- enrichplot:::gsInfo(gsea_GO_obj$d10, geneSetID = gs_id) %>%
+  mutate(time = "d10")
+
+df_d13 <- enrichplot:::gsInfo(gsea_GO_obj$d13, geneSetID = gs_id) %>%
+  mutate(time = "d13")
+
+df_all <- bind_rows(df_d10, df_d13)
+
+df_all <- df_all |>
+  mutate(
+    sig = case_when(
+      time == "d13" ~ TRUE,
+      time == "d10" ~ FALSE
+    )
+  )
+
+p_es <- ggplot(df_all, aes(x = x)) +
+
+  ## ES curves
+  geom_line(
+    aes(
+      y = runningScore,
+      color = time,
+      linetype = sig
+    ),
+    linewidth = 1.1
+  ) +
+
+  ## zero line
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+
+  ## barcode (gene hits)
+  geom_linerange(
+    data = filter(df_all, position == 1),
+    aes(
+      ymin = -0.05,
+      ymax = -0.01,
+      color = time
+    ),
+    alpha = 0.6
+  ) +
+
+  scale_color_manual(
+    values = cfg$col.time,
+    name = "Time"
+  ) +
+
+  scale_linetype_manual(
+    values = c(
+      "TRUE"  = "solid",   # significant (d13)
+      "FALSE" = "dashed"   # not significant (d10)
+    ),
+    name = "Significance",
+    labels = c("FDR ≥ 0.05", "FDR < 0.05")
+  ) +
+
+  labs(
+    y = "Running enrichment score (ES)",
+    x = NULL,
+    title = gs_id
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+df_rank <- df_d13 |>
+  distinct(x, geneList)
+
+p_rank <- ggplot(df_rank, aes(x = x, y = geneList)) +
+  geom_line(color = "grey40") +
+  geom_hline(yintercept = 0, color = "grey70") +
+  labs(
+    x = "Ranked genes",
+    y = "log2FC"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+p_es / p_rank +
+  plot_layout(heights = c(3, 1))
+
+#gsea_GO_obj$d10@result[gsea_GO_obj$d10@result$Description == gs_id,]
+gsea_GO_obj$d13@result[gsea_GO_obj$d13@result$Description == gs_id,]
+
+```
+
+
+
+
+
+
+
+### GOBP_RESPONSE_TO_OXYGEN_CONTAINING_COMPOUND
+
+
+
+```{r, fig.height=5, fig.width=4, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+gs_id <- "GOBP_RESPONSE_TO_OXYGEN_CONTAINING_COMPOUND"
+df_10 <- NULL
+df_13 <- NULL
+df_d10 <- enrichplot:::gsInfo(gsea_GO_obj$d10, geneSetID = gs_id) %>%
+  mutate(time = "d10")
+
+df_d13 <- enrichplot:::gsInfo(gsea_GO_obj$d13, geneSetID = gs_id) %>%
+  mutate(time = "d13")
+
+df_all <- bind_rows(df_d10, df_d13)
+
+df_all <- df_all |>
+  mutate(
+    sig = case_when(
+      time == "d13" ~ TRUE,
+      time == "d10" ~ FALSE
+    )
+  )
+
+p_es <- ggplot(df_all, aes(x = x)) +
+
+  ## ES curves
+  geom_line(
+    aes(
+      y = runningScore,
+      color = time,
+    ),
+    linewidth = 1.1
+  ) +
+
+  ## zero line
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+
+  ## barcode (gene hits)
+  geom_linerange(
+    data = filter(df_all, position == 1),
+    aes(
+      ymin = -0.05,
+      ymax = -0.01,
+      color = time
+    ),
+    alpha = 0.6
+  ) +
+
+  scale_color_manual(
+    values = cfg$col.time,
+    name = "Time"
+  ) +
+
+ 
+
+  labs(
+    y = "Running enrichment score (ES)",
+    x = NULL,
+    title = gs_id
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+df_rank <- df_d13 |>
+  distinct(x, geneList)
+
+p_rank <- ggplot(df_rank, aes(x = x, y = geneList)) +
+  geom_line(color = "grey40") +
+  geom_hline(yintercept = 0, color = "grey70") +
+  labs(
+    x = "Ranked genes",
+    y = "log2FC"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+p_es / p_rank +
+  plot_layout(heights = c(3, 1))
+
+gsea_GO_obj$d10@result[gsea_GO_obj$d10@result$Description == gs_id,]
+gsea_GO_obj$d13@result[gsea_GO_obj$d13@result$Description == gs_id,]
+
+```
+
+
+
+
+
+
+
+
+# Overlap LPS/Poly:(IC), jaccard index
+
+To quantify the similarity of transcriptional responses across stimuli, we compared differentially expressed genes (DEGs) identified for Poly(I:C), and LPS treatments in both immature and mature macrophages. 
+For each stimulus, DEGs were stratified into six categories based on cell state specificity (immature only, mature only, or shared) and direction of regulation (up- or downregulated):
+
+- (i) response genes in immature macrophages only, UP
+
+- (ii) response genes in immature macrophages only, DOWN
+
+- (iii) response genes in both mature and immature macrophages, UP
+
+- (iv) response genes in both mature and immature macrophages, DOWN
+
+- (v) response genes in mature macrophages only, UP
+
+- (vi) response genes in mature macrophages only, DOWN
+
+For each of these six gene sets, we performed pairwise comparisons between stimuli using the Jaccard index, defined as the ratio of the size of the intersection to the size of the union of the respective DEG sets. This approach enabled a systematic assessment of overlap and divergence in stimulus-specific transcriptional programs across macrophage states.
+
+
+
+```{r}
+
+poly_list <- polyIC_sets %>%
+  group_by(cluster) %>%
+  summarise(genes = list(unique(gene_name)), .groups = "drop") %>%
+  deframe()
+
+lps_list <- LPS_sets %>%   
+  group_by(cluster) %>%
+  summarise(genes = list(unique(gene_name)), .groups = "drop") %>%
+  deframe()
+
+```
+
+```{r Figure_5C, fig.height=6, fig.width=6}
+
+lps_poly   <- compute_jaccard(lps_list, poly_list)
+
+
+pheatmap(lps_poly,
+         main = "LPS vs PolyIC",
+         breaks = seq(0, 0.8, length.out = 101),
+         color = colorRampPalette(cfg$HEATMAP_COLORS_BlueOrange)(100),
+         display_numbers = TRUE,
+         cluster_rows = FALSE, cluster_cols = FALSE,
+
+         number_format = "%.2f")
+
+
+```
+
+
+## LPS_i versus Poly:(IC)_i
+
+here we look at the genes commonly up with LPS and poly:(IC) in immature macrophages only
+
+
+```{r, fig.height=6, fig.width=6}
+common_i <- polyIC_sets %>%
+  filter(cluster == "Poly_i",
+         gene_name %in% LPS_sets$gene_name[LPS_sets$cluster == "LPS_i"]) %>%
+  dplyr::select(gene_name)
+  
+```
+
+Genes common for LPS_i and polyIC_i clusters: `r common_i`.
+
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+background <-  (mcols(dds))$gene_name
+background_h <-  mousegnameConverter(data.frame(MGI.symbol = background), colname = "MGI.symbol")
+
+
+signature <-  unique(common_i)
+signature <- dplyr::pull(signature, gene_name)
+signature_h <-  mousegnameConverter(data.frame(MGI.symbol = signature), colname = "MGI.symbol")
+
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = t2g_GO)
+ego_module1_K <- enricher(gene = signature, universe = background, TERM2GENE = t2g_KEGG)
+
+
+
+ego_ChEA <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = chea_t2g, minGSSize = 10, maxGSSize = 5000)
+
+ego_encode <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = encode_t2g, minGSSize = 10, maxGSSize = 5000)
+
+b_H <- barplot(ego_module1_H, title = "Mouse hallmark enriched pathways", showCategory = 3)  
+b_C <- barplot(ego_module1_C5, title = "Mouse C5 GO:BP enriched pathways", showCategory = 3) 
+b_K      <- barplot(ego_module1_K, title = "Mouse KEGG", showCategory = 3)
+b_ChEA   <- barplot(ego_ChEA, title = "ChEA 2022", showCategory = 3)
+b_encode <- barplot(ego_encode, title = "ENCODE Histone Mods", showCategory = 3)
+
+enrichent_table <- NULL
+enrichent_table <- do.call(rbind, list(
+  add_enrichment(b_H,      "MSigDB:H",        "i"),
+  add_enrichment(b_C,      "MSigDB:C5:BP",    "i"),
+  add_enrichment(b_K,      "MSigDB:KEGG",     "i"),
+  add_enrichment(b_ChEA,   "Enrichr:ChEA",    "i"),
+  add_enrichment(b_encode, "Enrichr:ENCODE",  "i")
+))
+
+
+```
+
+
+## LPS_iii versus Poly:(IC)_iii
+
+here we look at the genes commonly up with LPS and poly:(IC) in both immature and mature macrophages 
+
+
+```{r, fig.height=6, fig.width=6}
+common_iii <- polyIC_sets %>%
+  filter(cluster == "Poly_iii",
+         gene_name %in% LPS_sets$gene_name[LPS_sets$cluster == "LPS_iii"]) %>%
+  dplyr::select(gene_name)
+  
+```
+
+Genes common for LPS_iii and polyIC_iii clusters: `r common_iii`.
+
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+
+signature <-  unique(common_iii)
+signature <- dplyr::pull(signature, gene_name)
+signature_h <-  mousegnameConverter(data.frame(MGI.symbol = signature), colname = "MGI.symbol")
+
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = t2g_GO)
+ego_module1_K <- enricher(gene = signature, universe = background, TERM2GENE = t2g_KEGG)
+ego_ChEA <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = chea_t2g, minGSSize = 10, maxGSSize = 5000)
+ego_encode <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = encode_t2g, minGSSize = 10, maxGSSize = 5000)
+
+b_H <- barplot(ego_module1_H, title = "Mouse hallmark enriched pathways", showCategory = 15)  
+b_C <- barplot(ego_module1_C5, title = "Mouse C5 GO:BP enriched pathways", showCategory = 15) 
+b_K      <- barplot(ego_module1_K, title = "Mouse KEGG", showCategory = 15)
+b_ChEA   <- barplot(ego_ChEA, title = "ChEA 2022", showCategory = 15)
+b_encode <- barplot(ego_encode, title = "ENCODE Histone Mods", showCategory = 15)
+
+enrichent_table <- do.call(rbind, list(
+  enrichent_table,
+  add_enrichment(b_H,      "MSigDB:H",        "iii"),
+  add_enrichment(b_C,      "MSigDB:C5:BP",    "iii"),
+  add_enrichment(b_K,      "MSigDB:KEGG",     "iii"),
+  add_enrichment(b_ChEA,   "Enrichr:ChEA",    "iii"),
+  add_enrichment(b_encode, "Enrichr:ENCODE",  "iii")
+))
+
+
+```
+
+## LPS_v versus Poly:(IC)_v
+
+here we look at the genes commonly up with LPS and poly:(IC) in mature macrophages only
+
+
+```{r, fig.height=6, fig.width=6}
+common_v <- polyIC_sets %>%
+  filter(cluster == "Poly_v",
+         gene_name %in% LPS_sets$gene_name[LPS_sets$cluster == "LPS_v"]) %>%
+  dplyr::select(gene_name)
+  
+```
+
+Genes common for LPS_v and polyIC_v clusters: `r common_v`.
+
+
+
+```{r, fig.height=3, fig.width=12, echo=TRUE, message=FALSE, warning=FALSE, out.width='100%'}
+# The background set should contain all (and only those) genes that were tested/considered to generate the signature gene set (aka foreground).
+
+signature <-  unique(common_v)
+signature <- dplyr::pull(signature, gene_name)
+signature_h <-  mousegnameConverter(data.frame(MGI.symbol = signature), colname = "MGI.symbol")
+
+
+ego_module1_H <- enricher(gene = signature, universe = background, TERM2GENE = t2g_H)
+ego_module1_C5 <- enricher(gene = signature, universe = background, TERM2GENE = t2g_GO)
+ego_module1_K <- enricher(gene = signature, universe = background, TERM2GENE = t2g_KEGG)
+ego_ChEA <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = chea_t2g, minGSSize = 10, maxGSSize = 5000)
+ego_encode <- enricher(gene = signature_h$MGI.symbol, universe = background_h$MGI.symbol, TERM2GENE = encode_t2g, minGSSize = 10, maxGSSize = 5000)
+
+b_H <- barplot(ego_module1_H, title = "Mouse hallmark enriched pathways", showCategory = 15)  
+b_C <- barplot(ego_module1_C5, title = "Mouse C5 GO:BP enriched pathways", showCategory = 15) 
+b_K      <- barplot(ego_module1_K, title = "Mouse KEGG", showCategory = 15)
+b_ChEA   <- barplot(ego_ChEA, title = "ChEA 2022", showCategory = 15)
+b_encode <- barplot(ego_encode, title = "ENCODE Histone Mods", showCategory = 15)
+
+enrichent_table <- do.call(rbind, list(
+  enrichent_table,
+  add_enrichment(b_H,      "MSigDB:H",        "v"),
+  add_enrichment(b_C,      "MSigDB:C5:BP",    "v"),
+  add_enrichment(b_K,      "MSigDB:KEGG",     "v"),
+  add_enrichment(b_ChEA,   "Enrichr:ChEA",    "v"),
+  add_enrichment(b_encode, "Enrichr:ENCODE",  "v")
+))
+
+
+```
+## Table of enrichments
+
+```{r}
+DT::datatable(enrichent_table, extensions = 'Buttons', 
+               options = list( dom = 'Bfrtip',
+              buttons = c('csv', 'excel')))
+```
+
+
+# Sessio info
+
+```{r echo=TRUE}
+sessionInfo()
+
+```
+

@@ -1,0 +1,394 @@
+---
+title: "Exploratory: maturation of monocytes/macrophages in the ScPCA atlas"
+author: "Maud Plaschka"
+date: "`r Sys.Date()`"
+output:
+  html_document: 
+    keep_md: true
+    toc: yes
+    toc_float: yes
+    code_folding: hide
+    highlight: pygments
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,
+                      global.par = TRUE,
+                      error = FALSE,
+                      dev = c("png", "pdf"))
+set.seed(12345)
+```
+
+```{r paths, include=FALSE}
+# project paths (DATA_DIR, RESOURCES_DIR, RESULTS_DIR, ...), see R/project_paths.R
+source("../R/project_paths.R")
+```
+
+# Configuration set-up
+
+## Libraries
+
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(patchwork)
+library(dplyr)
+library(tidyverse)
+library(viridis)
+library(gprofiler2)
+library(DESeq2)
+library(data.table)
+library(ggrastr)
+```
+
+## Variables
+
+Same thresholds and maturation call as in `Figure_1D-F_tabula-muris-senis.Rmd`.
+
+```{r}
+cfg <- list()
+cfg$P_THRESH <- 0.05
+cfg$LFC_THRESH <- log2(1.5)
+cfg$SEED <- 12345
+cfg$MATURE_OFFSET <- 0.3     # mature if Switch.DOWN1 < Switch.UP1 + 0.3 (Fig 1E-F)
+cfg$MIN_CELLS <- 50          # min cells per group to report a percentage (Fig 1F)
+cfg$MYELOID_PATTERN <- "macrophage|Macrophage|monocyte|Monocyte|Kupffer|microglia|microglial|mac|macro|Mac|Macro"
+```
+
+## Functions
+
+```{r message=FALSE, warning=FALSE}
+run_DE <- function(dds, contrast_vector){
+  dds <- nbinomWaldTest(dds)
+  res_DE <- results(dds, contrast = contrast_vector)
+  res_DE <- lfcShrink(dds, res = res_DE, coef = paste0(contrast_vector[1],"_",contrast_vector[2], "_vs_", contrast_vector[3]), type="apeglm")
+  res_DE$gene_name <- mcols(dds)$gene_name
+  res_DE$gene_id <- mcols(dds)$gene_id
+  return(res_DE)
+}
+```
+
+## Input
+
+### ScPCA Portal
+
+[Single-cell Pediatric Cancer Atlas](https://scpca.alexslemonade.org/) (Alex's Lemonade Stand Foundation).
+Projects were downloaded from the portal as **merged SingleCellExperiment** objects (one per project) and unzipped into `data_dir`, giving `SCPCP<id>_single-cell_merged/SCPCP<id>_merged.rds`.
+The download README lists 15 projects (SCPCP000001, 02, 04, 05, 06, 10, 11, 12, 13, 15, 16, 17, 18, 21, 23); usage restricted to research or academic purposes.
+Merged objects are documented [here](https://scpca.readthedocs.io/en/stable/merged_objects.html#components-of-a-singlecellexperiment-merged-object): `colData` holds `library_id`, the sample metadata (incl. `diagnosis`) and the SingleR (`singler_celltype_annotation`) / CellAssign (`cellassign_celltype_annotation`) labels; rownames are Ensembl gene ids.
+
+_Please adapt the path to your local path._
+
+```{r}
+data_dir <- file.path(RESOURCES_DIR, "ScPCA_all_solid_tumors")
+sce_files <- list.files(data_dir, pattern = "_merged\\.rds$", recursive = TRUE, full.names = TRUE)
+names(sce_files) <- sub("_merged\\.rds$", "", basename(sce_files))
+sce_files
+```
+
+### Maturation signature from our RNA-Seq, untreated day 3 versus 1
+
+As in Fig 1D-F, DEGs `ctr_3d` vs `ctr_24h` from the `dds` built in `00_DESeq-RNA-maturation_init.Rmd`.
+
+```{r message=FALSE, warning=FALSE}
+dds <- readRDS(file.path(RESULTS_DIR, "00_DESeq_RNA-maturation_init.rds"))
+dds$condition <- relevel(dds$condition, ref = "ctr_24h")
+switch <- run_DE(dds, contrast_vector = c("condition", "ctr_3d", "ctr_24h")) %>%
+  as.data.table %>%
+  filter(is.finite(padj), padj < cfg$P_THRESH, abs(log2FoldChange) > cfg$LFC_THRESH)
+```
+
+### Mouse to human
+
+The signature is mouse (Ensembl `ENSMUSG`); ScPCA is human (Ensembl `ENSG`).
+We map with `gprofiler2::gorth` (as for the cell-cycle genes in Fig 1) and keep only one-to-one orthologs, so that a mouse gene never counts twice in a score.
+
+```{r message=FALSE, warning=FALSE}
+orth <- gorth(switch$gene_id, source_organism = "mmusculus", target_organism = "hsapiens", mthreshold = 1, filter_na = TRUE) %>%
+  group_by(ortholog_ensg) %>% filter(n() == 1) %>% ungroup()
+switch_hs <- switch %>% inner_join(orth %>% dplyr::select(input, ortholog_ensg, ortholog_name), by = c("gene_id" = "input"))
+UP_hs   <- unique(switch_hs$ortholog_ensg[switch_hs$log2FoldChange > 0])
+DOWN_hs <- unique(switch_hs$ortholog_ensg[switch_hs$log2FoldChange < 0])
+data.frame(set = c("UP", "DOWN"),
+           mouse = c(sum(switch$log2FoldChange > 0), sum(switch$log2FoldChange < 0)),
+           human_1to1 = c(length(UP_hs), length(DOWN_hs)))
+```
+
+# Analysis
+
+## Subset monocytes/macrophages and score
+
+Each library (sample) of each project is normalized and scored with `AddModuleScore` (seeded) on all its cells, so the control gene bins are stable; then cells annotated as monocyte/macrophage by SingleR **or** CellAssign are kept.
+
+```{r message=FALSE, warning=FALSE}
+# harmonize SingleR / CellAssign labels
+harmonize <- function(x) dplyr::case_when(
+  grepl("progenitor", x, ignore.case = TRUE) & !grepl("neur|glia|oligo|astro", x, ignore.case = TRUE) ~ "Progenitor",
+  grepl("macrophage|Kupffer|microglia|Macrophages", x, ignore.case = TRUE) ~ "Macrophage",
+  grepl("monocyte|Monocytes", x, ignore.case = TRUE) ~ "Monocyte",
+  TRUE ~ NA_character_)
+
+scores <- NULL
+for(proj in names(sce_files)){
+  sce_proj <- readRDS(sce_files[[proj]])
+  cd <- colData(sce_proj)
+  # diagnosis is in colData of merged objects; fall back to the sample metadata table if not
+  if(!"diagnosis" %in% colnames(cd)){
+    sm <- as.data.frame(metadata(sce_proj)$sample_metadata)
+    cd$diagnosis <- sm$diagnosis[match(cd$sample_id, sm$sample_id)]
+  }
+  ct_singler <- if("singler_celltype_annotation" %in% colnames(cd)) cd$singler_celltype_annotation else rep(NA, ncol(sce_proj))
+  ct_cellassign <- if("cellassign_celltype_annotation" %in% colnames(cd)) cd$cellassign_celltype_annotation else rep(NA, ncol(sce_proj))
+  h_sr <- harmonize(ct_singler); h_ca <- harmonize(ct_cellassign)
+  ct_harmonized <- dplyr::case_when(
+    h_sr == "Progenitor" | h_ca == "Progenitor" ~ "Progenitor",  # either method
+    h_sr == h_ca ~ h_sr,                                          # Mac/Mono: both methods agree
+    TRUE ~ NA_character_)
+  myeloid <- !is.na(ct_harmonized)
+  message(proj, ": ", ncol(sce_proj), " cells; ",
+          paste(names(table(ct_harmonized)), table(ct_harmonized), collapse = ", "))
+  for(lib in unique(cd$library_id[myeloid])){
+    in_lib <- cd$library_id == lib
+    if(sum(in_lib & myeloid) < 20) next
+    # score on all cells of the library (stable AddModuleScore bins), then keep selected cells
+    srat <- CreateSeuratObject(counts = counts(sce_proj)[, in_lib])
+    srat <- NormalizeData(srat, verbose = FALSE)
+    up <- intersect(UP_hs, rownames(srat)); down <- intersect(DOWN_hs, rownames(srat))
+    srat <- AddModuleScore(srat, features = list(UP = up), name = "Switch.UP", seed = cfg$SEED)
+    srat <- AddModuleScore(srat, features = list(DOWN = down), name = "Switch.DOWN", seed = cfg$SEED)
+    keep <- myeloid[in_lib]
+    scores <- rbind(scores, data.frame(
+      barcode = colnames(srat)[keep],
+      project = proj,
+      library = lib,
+      diagnosis = cd$diagnosis[in_lib][keep],
+      cell_type = ct_harmonized[in_lib][keep],
+      label_singler = ct_singler[in_lib][keep],
+      label_cellassign = ct_cellassign[in_lib][keep],
+      Switch.UP1 = srat$Switch.UP1[keep],
+      Switch.DOWN1 = srat$Switch.DOWN1[keep]))
+  }
+  rm(sce_proj); gc()
+}
+
+# thresholds from cells that should be immature
+cfg$REF_TYPES <- c("Progenitor", "Monocyte")   # use "Progenitor" alone if too strict
+ref <- scores$cell_type %in% cfg$REF_TYPES
+cfg$UP_THR   <- quantile(scores$Switch.UP1[ref], 0.95)    # vertical
+cfg$DOWN_THR <- quantile(scores$Switch.DOWN1[ref], 0.50)  # horizontal
+c(UP = cfg$UP_THR, DOWN = cfg$DOWN_THR)
+
+scores <- scores %>%
+  mutate(mature = Switch.UP1 > cfg$UP_THR & Switch.DOWN1 < cfg$DOWN_THR)
+fwrite(scores, file.path(RESULTS_DIR, "exploratory_ScPCA_scores.tsv"), sep = "\t")
+table(scores$diagnosis, scores$cell_type)
+table(scores$label_singler[scores$cell_type == "Progenitor"])
+```
+
+## Plot settings
+
+Shared order, colours and theme for all plots below.
+Cells with no diagnosis are removed; diagnoses are ordered by the median Maturation UP score of their macrophages.
+
+```{r plot_settings, message=FALSE, warning=FALSE}
+cfg$CT_ORDER <- c("Progenitor", "Monocyte", "Macrophage")
+cfg$CT_COL <- c(Progenitor = "#41b6c4", Monocyte = "#41ab5d", Macrophage = "#fec44f")
+cfg$MIN_LIBRARIES <- 3   # diagnoses with fewer libraries are not shown in the per-library plots
+cfg$CNS_PATTERN <- "glioma|astrocytoma|ATRT|teratoid|ganglioglioma|glial|glioblastoma|cortical dysplasia|xanthoastrocytoma|medulloblastoma|ependymoma"
+cfg$col.site <- c("CNS" = "#7570b3", "non-CNS" = "#d95f02")
+
+theme_fig <- function(base_size = 16){
+  theme_classic(base_size = base_size) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, colour = "black"),
+          axis.text.y = element_text(colour = "black"),
+          strip.background = element_blank(),
+          strip.text = element_text(face = "bold"),
+          legend.position = "right")
+}
+
+dx_order <- scores %>%
+  filter(!is.na(diagnosis), cell_type == "Macrophage") %>%
+  group_by(diagnosis) %>% summarise(med = median(Switch.UP1), .groups = "drop") %>%
+  arrange(med) %>% pull(diagnosis)
+dx_order <- c(setdiff(sort(unique(na.omit(scores$diagnosis))), dx_order), dx_order)  # diagnoses without macrophages first
+
+scores_p <- scores %>%
+  filter(!is.na(diagnosis)) %>%
+  mutate(cell_type = factor(cell_type, levels = cfg$CT_ORDER),
+         diagnosis = factor(diagnosis, levels = dx_order),
+         site = ifelse(grepl(cfg$CNS_PATTERN, diagnosis, ignore.case = TRUE), "CNS", "non-CNS"))
+```
+
+## Maturation UP vs DOWN per cell type and cancer type
+
+A cell is called **mature** if Maturation UP is above the 95th percentile and Maturation DOWN below the median of the progenitors and monocytes (dashed lines; thresholds from the chunk above).
+
+```{r scatter_scpca, echo=TRUE, fig.height=4, fig.width=11, out.width='100%', message=FALSE, warning=FALSE}
+c(UP = cfg$UP_THR, DOWN = cfg$DOWN_THR)
+
+for(dx in dx_order){
+  df <- scores_p %>% filter(diagnosis == dx)
+  p <- ggplot(df, aes(x = Switch.UP1, y = Switch.DOWN1, colour = mature)) +
+    ggrastr::rasterise(geom_point(size = 0.5, alpha = 0.6), dpi = 300) +
+    scale_colour_manual(values = c(`TRUE` = "#fd8d3c", `FALSE` = "grey70"),
+                        labels = c(`TRUE` = "mature", `FALSE` = "immature"), name = NULL) +
+    geom_vline(xintercept = cfg$UP_THR, colour = "blue", linetype = "dashed", linewidth = 1) +
+    geom_hline(yintercept = cfg$DOWN_THR, colour = "blue", linetype = "dashed", linewidth = 1) +
+    facet_wrap(~ cell_type, drop = FALSE) +
+    guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+    ggtitle(dx) + xlab("Maturation UP") + ylab("Maturation DOWN") +
+    theme_fig(14) + theme(axis.text.x = element_text(angle = 0, hjust = 0.5))
+  print(p)
+}
+```
+
+## Percentage of mature cells per cancer type and cell type
+
+As in Fig 1F, a percentage is reported only for groups with more than `r cfg$MIN_CELLS` cells.
+Diagnoses in the same order as above.
+
+```{r percent_scpca, echo=TRUE, fig.height=6, fig.width=16, out.width='100%', message=FALSE, warning=FALSE}
+percent <- scores_p %>%
+  group_by(diagnosis, cell_type) %>%
+  summarise(percent = 100 * mean(mature), n_cells = dplyr::n(), n_libraries = n_distinct(library), .groups = "drop") %>%
+  filter(n_cells > cfg$MIN_CELLS)
+DT::datatable(percent, extensions = 'Buttons', options = list(dom = 'Bfrtip', buttons = c('csv', 'excel')))
+
+ggplot(percent, aes(x = diagnosis, y = cell_type)) +
+  geom_point(aes(fill = percent, size = n_cells), shape = 21, colour = "black") +
+  scale_fill_viridis_c(limits = c(0, 100)) +
+  scale_size_area(max_size = 14, breaks = c(100, 1000, 5000, 15000)) +
+  theme_bw(base_size = 18) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, colour = "black"),
+        axis.text.y = element_text(colour = "black"),
+        panel.grid.minor = element_blank()) +
+  guides(fill = guide_colourbar(title = "% mature cells"),
+         size = guide_legend(title = "number of cells")) +
+  xlab(NULL) + ylab(NULL)
+```
+
+## Percentage of mature macrophages per library
+
+Macrophages only: progenitors and monocytes are left out, because diagnoses with many progenitors would otherwise look immature only because of their cell-type composition.
+One point per library (more than `r cfg$MIN_CELLS` macrophages); diagnoses with at least `r cfg$MIN_LIBRARIES` libraries, ordered by their median; CNS tumours (microglia) in purple.
+
+```{r percent_scpca_library, echo=TRUE, fig.height=6, fig.width=12, out.width='100%', message=FALSE, warning=FALSE}
+per_lib <- scores_p %>%
+  filter(cell_type == "Macrophage") %>%
+  group_by(diagnosis, site, library) %>%
+  summarise(percent = 100 * mean(mature), n_cells = dplyr::n(), .groups = "drop") %>%
+  filter(n_cells > cfg$MIN_CELLS) %>%
+  group_by(diagnosis) %>%
+  filter(n_distinct(library) >= cfg$MIN_LIBRARIES) %>%
+  ungroup()
+
+lib_order <- per_lib %>% group_by(diagnosis) %>% summarise(med = median(percent), .groups = "drop") %>% arrange(med) %>% pull(diagnosis)
+per_lib <- per_lib %>% mutate(diagnosis = factor(as.character(diagnosis), levels = as.character(lib_order)))
+n_lib <- per_lib %>% count(diagnosis, name = "n_libraries")
+
+ggplot(per_lib, aes(x = diagnosis, y = percent)) +
+  geom_boxplot(aes(fill = site), outlier.shape = NA, alpha = 0.4, width = 0.7) +
+  geom_point(aes(size = n_cells), position = position_jitter(width = 0.2, seed = cfg$SEED), alpha = 0.6) +
+  geom_text(data = n_lib, aes(x = diagnosis, y = 104, label = paste0("n=", n_libraries)), size = 4) +
+  scale_fill_manual(values = cfg$col.site, name = NULL) +
+  scale_size_area(max_size = 6, name = "macrophages") +
+  coord_cartesian(ylim = c(0, 106)) +
+  theme_fig(16) +
+  xlab(NULL) + ylab("% mature macrophages per library")
+
+fwrite(per_lib, file.path(RESULTS_DIR, "exploratory_ScPCA_percent-mature-macrophages_per-library.tsv"), sep = "\t")
+```
+
+## Maturation scores per cancer and cell type
+
+### Violins
+
+Whole distribution per diagnosis, to check whether Progenitor < Monocyte < Macrophage holds within each cancer.
+
+```{r violins_scpca, echo=TRUE, fig.height=6, fig.width=16, out.width='100%', message=FALSE, warning=FALSE}
+for(s in c("Switch.UP1", "Switch.DOWN1")){
+  thr <- if(s == "Switch.UP1") cfg$UP_THR else cfg$DOWN_THR
+  p <- ggplot(scores_p, aes(x = diagnosis, y = .data[[s]], fill = cell_type)) +
+    geom_violin(scale = "width", position = position_dodge(0.9, preserve = "single"), linewidth = 0.3) +
+    geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA, position = position_dodge(0.9, preserve = "single"), linewidth = 0.3) +
+    geom_hline(yintercept = thr, linetype = "dashed") +
+    scale_fill_manual(values = cfg$CT_COL, name = NULL, drop = FALSE) +
+    theme_fig(16) + theme(legend.position = "top") +
+    xlab(NULL) + ylab(ifelse(s == "Switch.UP1", "Maturation UP score", "Maturation DOWN score"))
+  print(p)
+}
+```
+
+### Tile heatmap of the mean score
+
+Fig 2 style; UP and DOWN side by side, groups with more than `r cfg$MIN_CELLS` cells.
+
+```{r tiles_scpca, echo=TRUE, fig.height=9, fig.width=10, out.width='70%', message=FALSE, warning=FALSE}
+tiles <- scores_p %>%
+  pivot_longer(c(Switch.UP1, Switch.DOWN1), names_to = "signature", values_to = "score") %>%
+  mutate(signature = factor(ifelse(signature == "Switch.UP1", "Maturation UP", "Maturation DOWN"),
+                            levels = c("Maturation UP", "Maturation DOWN"))) %>%
+  group_by(signature, diagnosis, cell_type) %>%
+  summarise(mean_score = mean(score), n = dplyr::n(), .groups = "drop") %>%
+  filter(n > cfg$MIN_CELLS)
+
+ggplot(tiles, aes(x = cell_type, y = diagnosis, fill = mean_score)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(mean_score, 2)), size = 4) +
+  scale_fill_viridis_c(name = "mean score") +
+  scale_x_discrete(drop = FALSE) +
+  facet_wrap(~ signature) +
+  theme_bw(base_size = 16) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, colour = "black"),
+        axis.text.y = element_text(colour = "black"),
+        panel.grid = element_blank(),
+        strip.background = element_blank(), strip.text = element_text(face = "bold")) +
+  xlab(NULL) + ylab(NULL)
+```
+
+### Per-patient medians (Progenitor, Monocyte, Macrophage)
+
+The patient (library) is the unit: one point per library and cell type (at least 10 cells), lines join the cell types of the same library, black bar = median over libraries.
+Only diagnoses with at least two cell types are shown.
+
+```{r lines_scpca, echo=TRUE, fig.height=9, fig.width=16, out.width='100%', message=FALSE, warning=FALSE}
+med_lib <- scores_p %>%
+  group_by(diagnosis, library, cell_type) %>%
+  summarise(med_UP = median(Switch.UP1), n = dplyr::n(), .groups = "drop") %>%
+  filter(n >= 10) %>%
+  group_by(diagnosis) %>%
+  filter(n_distinct(cell_type) >= 2) %>%
+  ungroup() %>%
+  mutate(diagnosis = droplevels(diagnosis))
+
+ggplot(med_lib, aes(x = cell_type, y = med_UP)) +
+  geom_line(aes(group = library), colour = "grey75", linewidth = 0.4) +
+  geom_point(aes(colour = cell_type), size = 2) +
+  stat_summary(fun = median, geom = "crossbar", width = 0.5, linewidth = 0.4) +
+  scale_colour_manual(values = cfg$CT_COL, name = NULL) +
+  scale_x_discrete(drop = FALSE) +
+  facet_wrap(~ diagnosis, ncol = 6, labeller = label_wrap_gen(width = 20)) +
+  theme_fig(14) + theme(legend.position = "top") +
+  xlab(NULL) + ylab("median Maturation UP per library")
+```
+
+Summary over all diagnoses: per library, is the macrophage median above the monocyte / progenitor median of the same library?
+
+```{r lines_summary, message=FALSE, warning=FALSE}
+med_lib %>%
+  dplyr::select(diagnosis, library, cell_type, med_UP) %>%
+  pivot_wider(names_from = cell_type, values_from = med_UP) %>%
+  summarise(libraries_Mac_and_Prog = sum(!is.na(Macrophage) & !is.na(Progenitor)),
+            Mac_gt_Prog = sum(Macrophage > Progenitor, na.rm = TRUE),
+            libraries_Mac_and_Mono = sum(!is.na(Macrophage) & !is.na(Monocyte)),
+            Mac_gt_Mono = sum(Macrophage > Monocyte, na.rm = TRUE),
+            libraries_Mono_and_Prog = sum(!is.na(Monocyte) & !is.na(Progenitor)),
+            Mono_gt_Prog = sum(Monocyte > Progenitor, na.rm = TRUE))
+```
+
+# Session info
+
+```{r echo=TRUE}
+sessionInfo()
+```
